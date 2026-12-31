@@ -3,7 +3,7 @@
 **Turn a Nintendo Joy-Con into the mouse of your Mac.** Point with your wrist, click with the
 trigger, scroll with the stick. Written entirely in [Blood](https://blood-lang.org).
 
-https://github.com/cethap/joycon-mouse/releases/latest
+[![Watch the film, 34 seconds](docs/film.jpg)](https://github.com/cethap/joycon-mouse/releases/download/v0.1.0/joycon-mouse-film.mp4)
 
 | ![The guide of the first minutes](docs/guide.png) | ![Practice and settings](docs/home.png) |
 | --- | --- |
@@ -20,7 +20,7 @@ https://github.com/cethap/joycon-mouse/releases/latest
 | **Joy-Con 2 (Switch 2)** | **No.** It speaks another protocol over Bluetooth LE. See [JoyMouse](https://github.com/myles-dean/joymouse), which uses its optical sensor |
 | Mac with Apple silicon, macOS 15 or later | Yes. Tried on macOS 27.0 |
 | Intel Mac | No |
-| Linux, Windows | Not yet. The engine compiles and passes its tests on Linux; reading the controller and moving the pointer are still to be written |
+| Linux, Windows | Not yet. The engine compiles and passes its tests on Linux arm64 (x86_64 not tried); reading the controller and moving the pointer are still to be written |
 
 **Honestly:** in my hands it is accurate but slower than a trackpad (about 2 bits per second
 against 4.5), and holding it up tires the wrist after a while. It shines away from the desk: on the
