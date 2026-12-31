@@ -1,0 +1,292 @@
+/// From what the hand turns to how far the pointer moves. Time comes from the sensor's own
+/// clock, never from when a report happened to arrive, so a slow Bluetooth moment changes when
+/// the pointer moves but not where it ends.
+namespace jcmouse
+
+const RAD: f64 = 0.017453292519943295
+
+/// How the hand's turning is made into pixels.
+@derive(Copy, Show) pub struct Feel {
+    /// Multiplies everything.
+    pub speed: f64 = 1.0
+    /// Pixels per degree when the hand barely moves: small, so a small button is a big target.
+    pub fine: f64 = 15.0
+    /// Pixels per degree in a wide sweep. The owner tried several and stayed with 49.
+    pub wide: f64 = 40.0
+    /// Degrees per second where the gain leaves `fine` and where it reaches `wide`.
+    /// Reached at the speed of his usual sweeps, so crossing the screen bends the wrist 21 degrees
+    /// and not 30: past that it gets tired.
+    pub fine_until: f64 = 8.0
+    pub wide_from: f64 = 100.0
+    /// Below this many degrees per second the motion fades: only the sensor's own noise.
+    pub rest: f64 = 0.4
+    /// Low-pass, in hertz, for a still hand, and how many more hertz per degree per second. Nearly
+    /// open: the owner steers with movements of 1 to 4 Hz and hardly trembles above that. With 3.2
+    /// the pointer ran on after the hand had stopped, to save six hundredths of a pixel of tremor.
+    pub calm_hz: f64 = 8.0
+    pub hz_per_speed: f64 = 1.0
+}
+
+/// Which way is down, how wrong the gyroscope is, and what the hand was doing a moment ago.
+@derive(Copy, Show) pub struct Aim {
+    /// The direction away from the ground, in the controller's frame, length 1.
+    up: V3
+    has_up: bool
+    /// What is left of the gyroscope's error after the factory calibration, degrees per second.
+    pub bias: V3
+    /// The way up on the screen, across the controller.
+    roll_y: f64
+    roll_z: f64
+    /// Filtered turn of the tip: right and up, degrees per second.
+    right: f64
+    rise: f64
+    speed: f64
+    window: Window
+    /// Seconds without anybody holding it.
+    pub resting: f64
+    pub parked: bool
+    waking: f64
+    learned: u64
+    /// Windows in a row that looked like the same table, with their average turn and first lean.
+    flat: u64
+    table: V3
+    table_lean: V3
+}
+
+/// Half a second of readings, to tell a still hand from a slow one.
+@derive(Copy, Show) pub struct Window {
+    n: u64
+    sum: V3
+    squares: V3
+    accel: V3
+    accel_squares: V3
+}
+
+pub fn Window.new() -> Window {
+    Window { n: 0, sum: V3.zero(), squares: V3.zero(), accel: V3.zero(), accel_squares: V3.zero() }
+}
+
+const WINDOW: u64 = 100
+/// How much of gravity is across the controller: the arm hangs below the first (63 degrees down)
+/// and points above the second (37 degrees down).
+const HANGING: f64 = 0.45
+const POINTING: f64 = 0.80
+/// Seconds for gravity to correct the attitude. Slow, because a moving hand shakes gravity.
+const GRAVITY_TIME: f64 = 1.0
+/// Largest error the gyroscope may have after calibration; more than that is a turning hand.
+const MOST_BIAS: f64 = 6.0
+/// What a table looks like: spread of the turn (degrees per second) and of the push (g) in half a
+/// second, how alike the windows of one rest must be, and how many are needed.
+const STILL_TURN: f64 = 0.5
+const STILL_SHAKE: f64 = 0.004
+const SAME_TURN: f64 = 0.25
+const SAME_LEAN: f64 = 0.004
+const WINDOWS_TO_TRUST: u64 = 4
+/// Once the table is certain, the pointer is let go of.
+const PARK_AFTER: f64 = 0.4
+/// Turning at least this fast, for this long, is somebody picking it up.
+const WAKE_SPEED: f64 = 4.0
+const WAKE_TIME: f64 = 0.04
+
+pub fn Aim.new() -> Aim { Aim.with_bias(V3.zero()) }
+
+pub fn Aim.with_bias(bias: V3) -> Aim {
+    Aim {
+        up: V3 { x: 0.0, y: 0.0, z: 1.0 }, has_up: false, bias: bias, roll_y: 0.0, roll_z: 1.0,
+        right: 0.0, rise: 0.0, speed: 0.0, window: Window.new(),
+        resting: 0.0, parked: false, waking: 0.0, learned: 0, flat: 0, table: V3.zero(), table_lean: V3.zero(),
+    }
+}
+
+/// How many times a still moment has corrected the bias.
+pub fn Aim.lessons(a: Aim) -> u64 { a.learned }
+
+/// Degrees per second of the tip, filtered.
+pub fn Aim.tip_speed(a: Aim) -> f64 { a.speed }
+
+/// Degrees per second right now, with almost no delay.
+pub fn Aim.flow(a: Aim) -> f64 { std.f64.hypot(a.right, a.rise) }
+
+/// How far the pointer moves for this reading, in pixels: right and down.
+pub fn Aim.step(mut a: Aim, s: Sample, feel: Feel) -> Point {
+    a.study(s)
+    let g = s.gyro.sub(a.bias)
+    a.follow_gravity(g, s.accel)
+    let (right, rise) = a.tip(g)
+    let raw = std.f64.hypot(right, rise)
+
+    // Fade instead of cutting: a slow, wanted movement still gets through, only slower.
+    let fade = std.f64.min(1.0, raw / feel.rest)
+    // Steady when slow, no lag when fast. The filter works on speed, so all that is turned
+    // arrives in the end; nothing is lost, only spread over a few milliseconds.
+    a.speed += (raw - a.speed) * (1.0 - std.f64.exp(-SAMPLE / 0.03))
+    let hz = feel.calm_hz + feel.hz_per_speed * std.f64.max(raw, a.speed)
+    let k = 1.0 - std.f64.exp(-std.f64.TAU * hz * SAMPLE)
+    a.right += (right * fade - a.right) * k
+    a.rise += (rise * fade - a.rise) * k
+
+    a.watch_rest(raw)
+    if a.parked { return Point { x: 0.0, y: 0.0 } }
+    let px = feel.gain(std.f64.hypot(a.right, a.rise)) * SAMPLE
+    Point { x: a.right * px, y: -a.rise * px }
+}
+
+/// Pixels per degree at this speed, with no corner anywhere: a corner is felt as a jerk.
+pub fn Feel.gain(f: Feel, speed: f64) -> f64 {
+    let t = std.f64.smoothstep(0.0, 1.0, std.f64.clamp(
+        std.f64.ln(std.f64.max(speed, 0.001) / f.fine_until) / std.f64.ln(f.wide_from / f.fine_until), 0.0, 1.0))
+    f.speed * (f.fine + (f.wide - f.fine) * t)
+}
+
+/// How the hand moves, seen by the person: right and up.
+///
+/// Pointing at the screen, it is where the tip goes, whatever the roll of the wrist. With the arm
+/// hanging, gravity runs along the controller: it cannot tell the roll any more, and past the
+/// vertical it would swap up and down. There, up is where the buttons look, and turning the wrist
+/// also moves to the sides, because that is what a hanging hand does best. The owner works like
+/// that up to half of the time.
+priv fn Aim.tip(mut a: Aim, g: V3) -> (f64, f64) {
+    let flat = std.f64.hypot(a.up.y, a.up.z)
+    let hang = 1.0 - std.f64.smoothstep(HANGING, POINTING, flat)
+    let y = a.up.y * (1.0 - hang)
+    let z = a.up.z * (1.0 - hang) + hang
+    let n = std.f64.hypot(y, z)
+    // Upside down and half way between both, there is no answer: keep the last one.
+    if n > 0.2 {
+        a.roll_y = y / n
+        a.roll_z = z / n
+    }
+    let twist = -g.x * a.up.x * hang
+    (twist - (g.z * a.roll_z + g.y * a.roll_y), g.z * a.roll_y - g.y * a.roll_z)
+}
+
+priv fn Aim.follow_gravity(mut a: Aim, g: V3, accel: V3) {
+    let size = accel.norm()
+    if !a.has_up {
+        if size > 0.7 && size < 1.3 {
+            a.up = accel.scale(1.0 / size)
+            a.has_up = true
+        }
+        return
+    }
+    // The ground stays still, so in the controller's frame it turns the other way.
+    a.up = a.up.add(a.up.cross(g).scale(RAD * SAMPLE))
+    // Trust gravity less the more the hand shakes it.
+    let doubt = std.f64.abs(size - 1.0) / 0.15
+    if doubt < 1.0 && size > 0.0 {
+        let k = (1.0 - doubt) * SAMPLE / (GRAVITY_TIME + SAMPLE)
+        a.up = a.up.add(accel.scale(1.0 / size).sub(a.up).scale(k))
+    }
+    let n = a.up.norm()
+    if n > 0.0 { a.up = a.up.scale(1.0 / n) }
+}
+
+/// Learns the gyroscope's error, but only on a table: a whole two seconds in which nothing shakes
+/// and nothing changes. Never in a hand: a slow approach looks just like an error, and unlearning
+/// it made the pointer sink five pixels per second when the hand stopped. The error itself stays
+/// the same for days (0.47 to 0.49 in three sessions), so there is no hurry.
+priv fn Aim.study(mut a: Aim, s: Sample) {
+    a.window.n += 1
+    a.window.sum = a.window.sum.add(s.gyro)
+    a.window.squares = a.window.squares.add(V3 { x: s.gyro.x * s.gyro.x, y: s.gyro.y * s.gyro.y, z: s.gyro.z * s.gyro.z })
+    a.window.accel = a.window.accel.add(s.accel)
+    a.window.accel_squares = a.window.accel_squares.add(V3 { x: s.accel.x * s.accel.x, y: s.accel.y * s.accel.y, z: s.accel.z * s.accel.z })
+    if a.window.n < WINDOW { return }
+    let w = a.window
+    a.window = Window.new()
+    let n = WINDOW.to_f64()
+    let mean = w.sum.scale(1.0 / n)
+    let noise = std.f64.max(spread(w.squares.x, mean.x, n), std.f64.max(spread(w.squares.y, mean.y, n), spread(w.squares.z, mean.z, n)))
+    let lean = w.accel.scale(1.0 / n)
+    let shake = std.f64.max(spread(w.accel_squares.x, lean.x, n), std.f64.max(spread(w.accel_squares.y, lean.y, n), spread(w.accel_squares.z, lean.z, n)))
+
+    let still = noise < STILL_TURN && shake < STILL_SHAKE && mean.norm() < MOST_BIAS
+    let same = a.flat == 0 || (mean.sub(a.table).norm() < SAME_TURN && lean.sub(a.table_lean).norm() < SAME_LEAN)
+    if !still || !same {
+        a.resting = 0.0
+        a.flat = 0
+        return
+    }
+    if a.flat == 0 { a.table_lean = lean }
+    // The average of all the windows of this rest.
+    a.table = a.table.add(mean.sub(a.table).scale(1.0 / (a.flat + 1).to_f64()))
+    a.flat = std.num.min(a.flat + 1, 40u64)
+    if a.flat < WINDOWS_TO_TRUST { return }
+    a.bias = a.table
+    a.learned += 1
+    a.resting += n * SAMPLE
+}
+
+priv fn spread(squares: f64, mean: f64, n: f64) -> f64 { std.f64.sqrt(std.f64.max(0.0, squares / n - mean * mean)) }
+
+/// Parks the pointer on a table, so typing next to it does not push it, and lets go in a blink.
+priv fn Aim.watch_rest(mut a: Aim, raw: f64) {
+    if !a.parked {
+        a.waking = 0.0
+        if a.resting >= PARK_AFTER { a.parked = true }
+        return
+    }
+    if raw < WAKE_SPEED {
+        a.waking = 0.0
+        return
+    }
+    a.waking += SAMPLE
+    if a.waking >= WAKE_TIME { a.unpark() }
+}
+
+pub fn Aim.unpark(mut a: Aim) {
+    a.parked = false
+    a.waking = 0.0
+    a.resting = 0.0
+}
+
+/// Fills in what Bluetooth lost, and turns bytes into readings in the order they were taken.
+@derive(Copy, Show) pub struct Feed {
+    timer: Option<u8>
+    last: Sample
+    has_last: bool
+    /// Readings missing since the last good one.
+    hole: u64
+    pub lost: u64
+}
+
+pub fn Feed.new() -> Feed {
+    Feed { timer: .None, last: Sample { gyro: V3.zero(), accel: V3.zero() }, has_last: false, hole: 0, lost: 0 }
+}
+
+/// A gap longer than this is not guessed: the hand may have done anything.
+const MOST_MISSING: u64 = 30
+
+/// Adds this report's readings to `out`, with the lost ones before them. Whole reports get lost,
+/// and now and then the sensor sends an empty reading inside a good report: both are holes.
+pub fn Feed.take(mut f: Feed, side: Side, cal: Calibration, r: Report, mut out: Vec<Sample>) {
+    if f.timer is .Some(before) {
+        let ticks = (r.timer.to_u64() + 256 - before.to_u64()) % 256
+        // The very same report twice.
+        if ticks == 0 { return }
+        // The clock of the controller is sometimes one tick off without having lost anything.
+        if ticks > 4 { f.hole += ticks - 3 }
+    }
+    f.timer = .Some(r.timer)
+    for raw in r.raw {
+        if raw.is_empty() {
+            f.hole += 1
+            continue
+        }
+        let s = cal.sample(side, raw)
+        f.lost += f.hole
+        if f.has_last && f.hole <= MOST_MISSING {
+            for i in 1u64..=f.hole {
+                let t = i.to_f64() / (f.hole + 1).to_f64()
+                out.push(Sample {
+                    gyro: f.last.gyro.scale(1.0 - t).add(s.gyro.scale(t)),
+                    accel: f.last.accel.scale(1.0 - t).add(s.accel.scale(t)),
+                })
+            }
+        }
+        f.hole = 0
+        out.push(s)
+        f.last = s
+        f.has_last = true
+    }
+}

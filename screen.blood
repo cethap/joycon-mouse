@@ -1,0 +1,33 @@
+/// The screens as one surface the pointer can never leave.
+namespace jcmouse
+
+pub fn Point.sub(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+pub fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+pub fn Point.scale(a: Point, k: f64) -> Point { Point { x: a.x * k, y: a.y * k } }
+pub fn Point.size(a: Point) -> f64 { std.f64.hypot(a.x, a.y) }
+pub fn Point.is_finite(a: Point) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) }
+
+/// The last position inside: the far edge itself already belongs to the next screen.
+const INSIDE: f64 = 0.01
+
+pub fn Rect.nearest(r: Rect, p: Point) -> Point {
+    Point {
+        x: std.f64.clamp(p.x, r.x, r.x + std.f64.max(0.0, r.w - INSIDE)),
+        y: std.f64.clamp(p.y, r.y, r.y + std.f64.max(0.0, r.h - INSIDE)),
+    }
+}
+
+/// `p`, or the closest place to it that some screen shows.
+pub fn on_screen(screens: [Rect], p: Point) -> Point {
+    let best = p
+    let far = std.f64.INFINITY
+    for r in screens {
+        let q = r.nearest(p)
+        let d = q.sub(p).size()
+        if d < far {
+            far = d
+            best = q
+        }
+    }
+    best
+}

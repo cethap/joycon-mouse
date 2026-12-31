@@ -1,0 +1,89 @@
+namespace practice
+
+test "every circle is inside the field and a try ends with a mark" {
+    let g = Game { tuning: Tuning { speed: 1.3, acceleration: 4.0, scroll: 2600.0 } }
+    g.play(Msg.Start(Tool.JoyCon), 0)
+    let now: u64 = 5
+    for i in 0u64..TARGETS {
+        let s = spot(i)
+        assert s.x >= 0.0 && s.y >= 0.0 && s.x + s.size <= FIELD_W && s.y + s.size <= FIELD_H
+        now += 1_000_000_000
+        g.play(Msg.Hit(i), now)
+        g.play(Msg.Hit(i), now) // a second click on the same circle is nothing
+    }
+    assert g.tool is .None && g.marks.len() == 1
+    assert g.marks[0].ms == 1000 && g.marks[0].misses == 0
+    assert g.marks[0].tuning.speed == 1.3 && g.marks[0].tuning.acceleration == 4.0
+    assert g.marks[0].bits > 3.0 && g.marks[0].bits < 6.0
+}
+
+test "missing lowers the mark, and clicks before the first circle do not count" {
+    let marks: Vec<f64> = []
+    for miss in [false, true] {
+        let g = Game {}
+        g.play(Msg.Start(Tool.Trackpad), 0)
+        g.play(Msg.Miss, 1)
+        for i in 0u64..TARGETS {
+            if miss && i == 9 { g.play(Msg.Miss, i * 500_000_000) }
+            g.play(Msg.Hit(i), (i + 1) * 500_000_000)
+        }
+        assert g.marks[0].misses == (if miss { 1u64 } else { 0u64 })
+        marks.push(g.marks[0].bits)
+    }
+    assert marks[1] < marks[0]
+}
+
+test "one press moves a setting one step, from wherever it was" {
+    let t = Tuning { speed: 1.23, acceleration: 1.0, scroll: 2600.0 }
+    assert std.f64.abs(Knob.Speed.next(t, true) - 1.3) < 1.0e-9
+    assert std.f64.abs(Knob.Speed.next(t, false) - 1.1) < 1.0e-9
+    assert Knob.Acceleration.next(t, false) == 0.75
+    assert Knob.Scroll.next(t, true) == 2800.0
+}
+
+test "tuning in the middle of a try does not touch the try" {
+    let g = Game {}
+    g.play(Msg.Start(Tool.JoyCon), 0)
+    g.play(Msg.Hit(0), 10)
+    g.play(Msg.Tune { knob: Knob.Speed, up: true }, 20)
+    assert g.at == 1 && g.misses == 0 && g.since == 10
+}
+
+test "the guide asks for the first thing that is missing" {
+    let none = Status {}
+    let awake = Status { running: true, right: SeatStatus { here: true, battery: 4 } }
+    let ready = Status { right: SeatStatus { here: true, battery: 4, calibrated: true }, ..awake }
+    assert step_now(false, ready, true) == Step.Allow
+    assert step_now(true, none, false) == Step.Connect
+    assert step_now(true, awake, false) == Step.Rest
+    assert step_now(true, ready, false) == Step.Try
+    assert step_now(true, ready, true) == Step.Done
+    // One that is only remembered as calibrated but sleeps is not ready.
+    assert !(Status { left: SeatStatus { calibrated: true } }).any_ready()
+}
+
+test "the guide ends with the first click, can be skipped, and comes back" {
+    let g = Game { guiding: true }
+    g.play(Msg.Popped, 1)
+    assert !g.guiding && g.tried
+    g.play(Msg.Guide, 2)
+    assert g.guiding && !g.tried
+    g.play(Msg.Skip, 3)
+    assert !g.guiding
+}
+
+test "it speaks the first language of the Mac" {
+    assert Lang.of_list("(\n    \"es-CO\",\n    \"en-US\"\n)\n") == Lang.Spanish
+    assert Lang.of_list("(\n    \"en-US\",\n    \"es-CO\"\n)\n") == Lang.English
+    assert Lang.of_list("(\n    \"fr-FR\"\n)\n") == Lang.English
+    assert Lang.of_list("") == Lang.English
+}
+
+test "the header says why the mouse does not work" {
+    let g = Game { tunable: true, status: Status { running: true, right: SeatStatus { here: true, battery: 4, calibrated: true } } }
+    assert state_line(g) == "Right Joy-Con · battery full"
+    g.status.paused = true
+    assert state_line(g) == "Paused: press + to go on"
+    g.status = Status {}
+    assert state_line(g) == "The mouse is off"
+}

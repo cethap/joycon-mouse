@@ -1,0 +1,21 @@
+/// What the window needs to know about the mouse, left in a small file every time it changes.
+namespace jcmouse
+
+@derive(Copy, Eq, Show, std.Json) pub struct SeatStatus {
+    pub here: bool = false
+    /// 0 empty, 1 critical, 2 low, 3 medium, 4 full.
+    pub battery: u8 = 0
+    /// Calibrated on a table, now or another day.
+    pub calibrated: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json) pub struct Status {
+    pub running: bool = false
+    pub paused: bool = false
+    pub left: SeatStatus = SeatStatus {}
+    pub right: SeatStatus = SeatStatus {}
+}
+
+pub fn Status.with(s: Status, side: Side, seat: SeatStatus) -> Status {
+    if side == Side.Left { Status { left: seat, ..s } } else { Status { right: seat, ..s } }
+}

@@ -1,0 +1,34 @@
+namespace jcmouse
+
+test "settings outside their limits are brought inside, and unknown names change nothing" {
+    let c = Config {}
+    let .Some(fast) = c.with("speed", 99.0) else { assert false; return }
+    assert fast.speed == FASTEST && fast.scroll == c.scroll
+    let .Some(flat) = c.with("acceleration", -3.0) else { assert false; return }
+    assert flat.acceleration == 0.0 && flat.settings().feel.wide == flat.settings().feel.fine
+    assert c.with("speeed", 1.0) is .None
+    assert c.with("speed", std.f64.NAN) is .None
+}
+
+test "the usual settings are the usual feel" {
+    let s = (Config {}).settings()
+    assert s.feel.speed == 1.0 && s.feel.fine == (Feel {}).fine && s.feel.wide == (Feel {}).wide
+}
+
+test "an old file without the new setting still works, and a broken one changes nothing" {
+    let .Some(old) = changed_config("{\"speed\":1.4}") else { assert false; return }
+    assert old.speed == 1.4 && old.acceleration == (Config {}).acceleration
+    for text in ["", "{", "{\"speed\":", "{\"speed\":\"fast\"}"] { assert changed_config(text) is .None }
+}
+
+test "it knows when it was opened as an application" {
+    assert in_app("/Applications/Joy-Con Mouse.app/Contents/MacOS/jcmouse")
+    assert !in_app("/Users/someone/joycon-mouse/bin/jcmouse")
+}
+
+test "the status of one hand does not touch the other" {
+    let s = (Status { running: true }).with(Side.Left, SeatStatus { here: true, battery: 3 }).with(Side.Right, SeatStatus { here: true, battery: 4, calibrated: true })
+    assert s.left.battery == 3 && !s.left.calibrated && s.right.calibrated
+    let back = std.json.decode<Status>(std.json.encode(s)) ?? Status {}
+    assert back == s
+}

@@ -1,0 +1,246 @@
+namespace jcmouse
+
+/// Moves for a while and tells how far the pointer went, on a screen with no edges.
+priv fn swept(roll: f64, right: f64, up: f64, reports: u64) -> Point {
+    let r = Rig.held(roll, [Rect { x: -100000.0, y: -100000.0, w: 200000.0, h: 200000.0 }])
+    r.still(20)
+    let from = r.engine.position()
+    r.turn(right, up, reports)
+    r.still(30)
+    r.engine.position().sub(from)
+}
+
+test "right is right and up is up, however the wrist is rolled" {
+    let level = swept(0.0, 60.0, 0.0, 20)
+    assert level.x > 200.0 && std.f64.abs(level.y) < level.x * 0.02
+    for roll in [-90.0f64, -45.0, -20.0, 20.0, 45.0, 90.0, 150.0] {
+        let p = swept(roll, 60.0, 0.0, 20)
+        assert std.f64.abs(p.x - level.x) < level.x * 0.04 && std.f64.abs(p.y) < level.x * 0.04
+        let q = swept(roll, 0.0, 40.0, 20)
+        assert q.y < -100.0 && std.f64.abs(q.x) < -q.y * 0.05
+    }
+}
+
+test "the same turn back brings the pointer back" {
+    let r = Rig.on([Rect { x: -100000.0, y: -100000.0, w: 200000.0, h: 200000.0 }])
+    let from = r.engine.position()
+    r.turn(80.0, 25.0, 30)
+    let far = r.engine.position().sub(from).size()
+    r.turn(-80.0, -25.0, 30)
+    r.still(30)
+    // Reversing passes through low gain, which costs a little; 3 % is not noticed.
+    assert far > 700.0 && r.engine.position().sub(from).size() < far * 0.03
+}
+
+test "gain never jumps, never falls, and stays between fine and wide" {
+    let f = Feel {}
+    let before = f.gain(0.0)
+    assert before == f.fine
+    for i in 1u64..4000 {
+        let g = f.gain(i.to_f64() * 0.1)
+        assert g >= before && g - before < 0.25 && g <= f.wide
+        before = g
+    }
+    assert f.gain(1000.0) == f.wide
+}
+
+test "on a table the error is learned and the pointer does not move at all" {
+    let r = Rig.new()
+    r.bias = V3 { x: 1.0, y: 2.2, z: -3.0 }
+    r.noise = 0.05
+    r.still(400) // 6 s
+    assert r.engine.is_parked(Side.Right)
+    assert r.engine.bias(Side.Right).sub(r.bias).norm() < 0.12
+    let from = r.engine.position()
+    r.acts.clear()
+    r.still(4000) // a minute
+    assert r.engine.position().sub(from).size() == 0.0 && r.acts.is_empty()
+}
+
+test "picking it up from the table wakes it within a few reports" {
+    let r = Rig.new()
+    r.still(400)
+    assert r.engine.is_parked(Side.Right)
+    r.turn(40.0, 0.0, 5)
+    assert !r.engine.is_parked(Side.Right)
+}
+
+test "a trembling hand that holds still does not travel" {
+    // Calibrated on a table before, and wrong by what that leaves.
+    let r = Rig.new()
+    r.engine.arrive(Side.Right, V3 { x: 0.3, y: 0.4, z: -0.4 }, r.now)
+    r.bias = V3 { x: 0.34, y: 0.44, z: -0.36 }
+    r.noise = 0.1
+    let far: f64 = 0.0
+    let from = r.engine.position()
+    for i in 0u64..2000 { // 30 s of 9 Hz tremor
+        let t = i.to_f64() * 0.015
+        r.step(3.0 * std.f64.sin(56.5 * t), 2.5 * std.f64.cos(50.0 * t))
+        if i > 600 { far = std.f64.max(far, r.engine.position().sub(from).size()) } else { from = r.engine.position() }
+    }
+    // What a table leaves uncorrected: under a pixel and a half per second.
+    assert far < 30.0
+}
+
+test "a slow sweep on purpose is not taken for an error" {
+    let r = Rig.on([Rect { x: -100000.0, y: -100000.0, w: 200000.0, h: 200000.0 }])
+    r.noise = 0.1
+    let from = r.engine.position()
+    r.shaky(4.0, 0.0, 400) // 24 degrees in 6 s
+    let p = r.engine.position().sub(from)
+    assert p.x > 24.0 * (Feel {}).fine * 0.85
+}
+
+test "lost reports change little of where a sweep ends" {
+    let whole = swept(0.0, 70.0, 10.0, 60)
+    let r = Rig.on([Rect { x: -100000.0, y: -100000.0, w: 200000.0, h: 200000.0 }])
+    r.still(20)
+    let from = r.engine.position()
+    for i in 0u64..60 {
+        if i % 9 == 4 { r.lose = 2 }
+        r.step(70.0, 10.0)
+    }
+    r.still(30)
+    let p = r.engine.position().sub(from)
+    assert p.sub(whole).size() < whole.size() * 0.03
+    assert r.engine.lost(Side.Right) > 20
+}
+
+test "the feed keeps order, ignores repeats and does not invent a long gap" {
+    let f = Feed.new()
+    let out: Vec<Sample> = []
+    let cal = Calibration.default()
+    let rep = Report {
+        timer: 254, battery: 4, charging: false, pad: Pad.none(), stick_x: 2048, stick_y: 2048,
+        raw: [Raw { gz: 100, az: -4096, ..Raw.zero() }; 3], has_motion: true,
+    }
+    f.take(Side.Right, cal, rep, mut out)
+    assert out.len() == 3
+    f.take(Side.Right, cal, rep, mut out)
+    assert out.len() == 3
+    f.take(Side.Right, cal, Report { timer: 1, ..rep }, mut out) // over the end of the byte
+    assert out.len() == 6 && f.lost == 0
+    f.take(Side.Right, cal, Report { timer: 10, ..rep }, mut out)
+    assert out.len() == 15 && f.lost == 6
+    f.take(Side.Right, cal, Report { timer: 110, ..rep }, mut out)
+    assert out.len() == 18
+    f.take(Side.Right, cal, Report { timer: 113, raw: [Raw.zero(); 3], has_motion: false, ..rep }, mut out)
+    assert out.len() == 18
+}
+
+test "single empty readings are holes to fill, not a hand that stops" {
+    let good = Raw { gz: 1000, az: -4096, ..Raw.zero() }
+    let rep = Report {
+        timer: 0, battery: 4, charging: false, pad: Pad.none(), stick_x: 2048, stick_y: 2048,
+        raw: [good, good, good], has_motion: true,
+    }
+    let f = Feed.new()
+    let out: Vec<Sample> = []
+    let cal = Calibration.default()
+    f.take(Side.Right, cal, rep, mut out)
+    f.take(Side.Right, cal, Report { timer: 3, raw: [good, Raw.zero(), Raw.zero()], ..rep }, mut out)
+    f.take(Side.Right, cal, Report { timer: 6, raw: [Raw.zero(); 3], has_motion: false, ..rep }, mut out)
+    f.take(Side.Right, cal, Report { timer: 9, ..rep }, mut out)
+    assert out.len() == 12
+    for s in out { assert std.f64.abs(s.gyro.z + 70.0) < 0.5 }
+}
+
+/// The owner's complaint: "I go up or to a side and it comes down softly a little".
+test "approaching something slowly teaches nothing, so the pointer stays when the hand stops" {
+    let truth = V3 { x: -0.7, y: 0.48, z: -0.12 }
+    let r = Rig.new()
+    r.engine.arrive(Side.Right, truth, r.now)
+    r.bias = truth
+    r.noise = 0.12
+    // Half a minute of slow approaches, mostly upwards, with the tremor of a steady hand.
+    for i in 0u64..20 {
+        for _ in 0u64..100 {
+            let t = r.now.to_f64() / 1.0e9
+            r.step(0.6 * std.f64.sin(9.0 * t), 0.7 + 0.5 * std.f64.cos(11.0 * t))
+        }
+    }
+    let learned = r.engine.bias(Side.Right).sub(truth).norm()
+    assert learned < 0.001
+    let from = r.engine.position()
+    r.still(130) // two seconds without moving
+    assert r.engine.position().sub(from).size() < 2.0
+}
+
+test "a table is only a table when nothing changes for two seconds" {
+    let r = Rig.new()
+    r.bias = V3 { x: -0.7, y: 0.48, z: -0.12 }
+    r.noise = 0.05
+    r.still(110) // 1.6 s
+    assert r.engine.bias(Side.Right).norm() == 0.0 && !r.engine.is_parked(Side.Right)
+    r.still(80)
+    assert r.engine.bias(Side.Right).sub(r.bias).norm() < 0.08 && r.engine.is_parked(Side.Right)
+}
+
+/// Holds the controller with the tip at `height` degrees and turns it as told, in its own frame.
+priv fn hanging(height: f64, gyro: V3, readings: u64) -> (Point, f64) {
+    let aim = Aim.new()
+    let (sh, ch) = std.f64.sin_cos(height * RAD)
+    for _ in 0u64..50 { let _ = aim.step(Sample { gyro: V3.zero(), accel: V3 { x: sh, y: 0.0, z: ch } }, Feel {}) }
+    let sum = Point { x: 0.0, y: 0.0 }
+    let h = height
+    for _ in 0u64..readings {
+        h -= gyro.y * SAMPLE
+        let (s, c) = std.f64.sin_cos(h * RAD)
+        sum = sum.add(aim.step(Sample { gyro: gyro, accel: V3 { x: s, y: 0.0, z: c } }, Feel {}))
+    }
+    (sum, h)
+}
+
+test "with the arm hanging, turning the wrist moves to that side" {
+    let turn = V3 { x: 60.0, y: 0.0, z: 0.0 }
+    let (down, _) = hanging(-75.0, turn, 60)
+    assert down.x > 200.0 && std.f64.abs(down.y) < down.x * 0.15
+    let (back, _) = hanging(-75.0, turn.scale(-1.0), 60)
+    assert back.x < -200.0
+    // Pointing at the screen, the same turn is only the wrist getting comfortable.
+    let (level, _) = hanging(0.0, turn, 60)
+    assert level.size() < 5.0
+}
+
+test "up stays up when the hanging hand swings past the vertical" {
+    let swing = V3 { x: 0.0, y: 50.0, z: 0.0 } // the tip goes from in front of the leg to behind it
+    let (whole, end) = hanging(-70.0, swing, 160)
+    assert end < -105.0
+    let (half, _) = hanging(-70.0, swing, 80)
+    assert half.y > 200.0 && whole.y > half.y * 1.8
+    let (forth, _) = hanging(-110.0, swing.scale(-1.0), 160)
+    assert forth.y < -400.0
+}
+
+test "going from hanging to pointing has no jump" {
+    let aim = Aim.new()
+    let worst = 0.0f64
+    let last = 0.0f64
+    for i in 0u64..700 {
+        let h = -90.0 + i.to_f64() * 0.15
+        let (s, c) = std.f64.sin_cos(h * RAD)
+        // Raising the tip at 30 degrees per second while drifting to the right.
+        let p = aim.step(Sample { gyro: V3 { x: 4.0, y: -30.0, z: -20.0 }, accel: V3 { x: s, y: 0.0, z: c } }, Feel {})
+        if i > 100 { worst = std.f64.max(worst, std.f64.abs(p.size() - last)) }
+        last = p.size()
+    }
+    assert worst < 0.12
+}
+
+/// The owner felt a force that carried the pointer past where the hand had stopped.
+test "when a slow hand stops, the pointer stops" {
+    let aim = Aim.new()
+    let level = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    for _ in 0u64..100 { let _ = aim.step(Sample { gyro: V3 { x: 0.0, y: 0.0, z: -5.0 }, accel: level }, Feel {}) }
+    let after = 0.0f64
+    for _ in 0u64..60 { after += aim.step(Sample { gyro: V3.zero(), accel: level }, Feel {}).x }
+    assert after < 1.0
+}
+
+test "half a degree per second still moves the pointer at least two thirds as much" {
+    let aim = Aim.new()
+    let level = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    let far = 0.0f64
+    for _ in 0u64..200 { far += aim.step(Sample { gyro: V3 { x: 0.0, y: 0.0, z: -0.5 }, accel: level }, Feel {}).x }
+    assert far > 0.5 * (Feel {}).fine * 0.66
+}

@@ -1,0 +1,764 @@
+/// Joy-Con Mouse, the launch film. One wrist, one trigger, 120 beats a minute.
+/// Every number on the screen was measured with a real controller.
+namespace bloodshot.joycon
+
+priv const BPM: f64 = 120.0
+
+priv fn c(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+priv fn cream() -> ui.Color { c(252, 243, 228) }
+priv fn blood() -> ui.Color { c(178, 0, 44) }
+priv fn ink() -> ui.Color { c(20, 9, 15) }
+priv fn soft() -> ui.Color { c(112, 78, 84) }
+priv fn rose() -> ui.Color { c(238, 172, 172) }
+priv fn neon() -> ui.Color { c(255, 74, 62) }
+/// Tall and narrow, registered in `Scene.fonts`.
+priv const TALL: u8 = 200
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// The beat as a time, halves included.
+priv fn at(beat: f64) -> u64 { (beat * 60.0 / BPM * 1.0e9).to_u64() }
+priv fn ramp(t: u64, beat: f64, long: f64) -> f32 { bloodshot.ramp(t, at(beat), at(long)) }
+priv fn within(t: u64, from: f64, to: f64) -> bool { t >= at(from) && t < at(to) }
+
+/// Arrives a little too far and comes back.
+priv fn back_out(u: f32) -> f32 {
+    let w = u - 1.0
+    1.0 + 2.6 * w * w * w + 1.6 * w * w
+}
+priv fn out(u: f32) -> f32 { let w = 1.0 - u; 1.0 - w * w * w }
+priv fn inout(u: f32) -> f32 { if u < 0.5 { 4.0 * u * u * u } else { let w = 2.0 - 2.0 * u; 1.0 - w * w * w * 0.5 } }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+// ── The controller ──────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct Rig {
+    priv shell: bloodshot.MeshId, priv core: bloodshot.MeshId, priv shoulder: bloodshot.MeshId, priv letters: bloodshot.MeshId, priv pin: bloodshot.MeshId, priv small: bloodshot.MeshId, priv lens: bloodshot.MeshId
+    priv rail: bloodshot.MeshId, priv cap: bloodshot.MeshId, priv well: bloodshot.MeshId, priv stick: bloodshot.MeshId
+    priv zr: bloodshot.MeshId, priv bar: bloodshot.MeshId, priv home: bloodshot.MeshId, priv led: bloodshot.MeshId
+    priv room: bloodshot.MeshId, priv card: bloodshot.MeshId
+}
+
+priv fn corner(mut p: Vec<bloodshot.Point2>, x: f32, y: f32, r: f32, from: f32) {
+    for i in 0u64..=14 {
+        let a = (from + 90.0 * i.to_f32() / 14.0) * std.f32.PI / 180.0
+        p.push(bloodshot.Point2 { x: x + r * std.f32.cos(a), y: y + r * std.f32.sin(a) })
+    }
+}
+
+/// Flat against the rail, round on the other side. One unit is ten centimetres. `inset` makes the
+/// dark core that shows in the seam between the two halves of the shell.
+priv fn outline(inset: f32) -> Vec<bloodshot.Point2> {
+    let p: Vec<bloodshot.Point2> = []
+    let i = inset
+    corner(mut p, -0.15 + 0.0, -0.48, 0.03 - i * 0.5, 180.0)
+    corner(mut p, 0.01, -0.34, 0.17 - i, 270.0)
+    corner(mut p, 0.01, 0.34, 0.17 - i, 0.0)
+    corner(mut p, -0.15 + 0.0, 0.48, 0.03 - i * 0.5, 90.0)
+    p
+}
+
+/// The letters on the buttons, drawn with thin strokes like the printed ones.
+priv fn stroke(mut m: bloodshot.Mesh3D, x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let k: f32 = 0.0125
+    m.push_tube(v(x + x0 * k, y + y0 * k, 0.0), v(x + x1 * k, y + y1 * k, 0.0), bloodshot.TubeOptions { r0: 0.0019, r1: 0.0019, segments: 8, cap: true })
+}
+
+priv fn letters() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    // X on top
+    stroke(mut m, 0.015, 0.345, -0.75, -1.0, 0.75, 1.0)
+    stroke(mut m, 0.015, 0.345, -0.75, 1.0, 0.75, -1.0)
+    // A on the right
+    stroke(mut m, 0.087, 0.273, -0.8, -1.0, 0.0, 1.0)
+    stroke(mut m, 0.087, 0.273, 0.8, -1.0, 0.0, 1.0)
+    stroke(mut m, 0.087, 0.273, -0.48, -0.3, 0.48, -0.3)
+    // Y on the left
+    stroke(mut m, -0.057, 0.273, -0.8, 1.0, 0.0, 0.0)
+    stroke(mut m, -0.057, 0.273, 0.8, 1.0, 0.0, 0.0)
+    stroke(mut m, -0.057, 0.273, 0.0, 0.0, 0.0, -1.0)
+    // B below, its bowls made of short strokes
+    stroke(mut m, 0.015, 0.201, -0.6, -1.0, -0.6, 1.0)
+    for (cy, r) in [(0.5f32, 0.5f32), (-0.5, 0.5)] {
+        stroke(mut m, 0.015, 0.201, -0.6, cy + r, 0.1, cy + r)
+        stroke(mut m, 0.015, 0.201, -0.6, cy - r, 0.1, cy - r)
+        for i in 0u64..6 {
+            let a0 = (90.0 - 30.0 * i.to_f32()) * std.f32.PI / 180.0
+            let a1 = (60.0 - 30.0 * i.to_f32()) * std.f32.PI / 180.0
+            stroke(mut m, 0.015, 0.201, 0.1 + r * std.f32.cos(a0), cy + r * std.f32.sin(a0), 0.1 + r * std.f32.cos(a1), cy + r * std.f32.sin(a1))
+        }
+    }
+    m
+}
+
+priv fn stick_mesh() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([bloodshot.profile3d(0.0, 0.0), bloodshot.profile3d(0.040, 0.0), bloodshot.profile3d(0.036, 0.045), bloodshot.profile3d(0.066, 0.062), bloodshot.profile3d(0.070, 0.074), bloodshot.profile3d(0.066, 0.086), bloodshot.profile3d(0.048, 0.082), bloodshot.profile3d(0.0, 0.076)], 64)
+}
+
+/// How the controller is doing at one instant.
+@derive(Copy)
+priv struct Pose {
+    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0
+    yaw: f32 = 0.0, pitch: f32 = 0.0, roll: f32 = 0.0, size: f32 = 1.0
+    /// 0 to 1: trigger, stick to the sides and up, and which face button.
+    pull: f32 = 0.0, lean_x: f32 = 0.0, lean_y: f32 = 0.0
+    lit: u8 = 0 // 1 trigger, 2 stick, 3 shoulder side, 4 X
+}
+
+priv fn Pose.place(p: Pose) -> bloodshot.Transform3D {
+    let turn = bloodshot.Transform3D.at(v(p.x, p.y, p.z)).yaw(p.yaw).pitch(p.pitch)
+    turn.compose(bloodshot.Transform3D {}.rotated_about(v(0.0, 0.0, 1.0), p.roll).scaled(p.size, p.size, p.size))
+}
+
+/// Injected plastic: a fine grain that breaks the reflection, and a thin satin coat.
+priv fn plastic(color: bloodshot.V3, rough: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: color, roughness: rough, base_ior: 1.5, clearcoat: 0.12, coat_roughness: 0.3, specular_aa: 1.0
+        weather: bloodshot.Weathering { micro_bump: 0.045, roughness_breakup: 0.14, scale: 95.0 }
+    }
+}
+
+priv fn part(mut s: bloodshot.Scene3D, one: bloodshot.Transform3D, two: bloodshot.Transform3D, m: bloodshot.MeshId, la: bloodshot.Transform3D, lb: bloodshot.Transform3D, mat: bloodshot.Material3D) {
+    s.moving_instance_trs(m, one.compose(la), two.compose(lb), mat)
+}
+priv fn lean(p: Pose) -> bloodshot.Transform3D { bloodshot.Transform3D.at(v(0.015, -0.035, 0.068)).yaw(p.lean_x * 0.3).pitch(std.f32.HALF_PI - p.lean_y * 0.3) }
+priv fn trigger(p: Pose) -> bloodshot.Transform3D { bloodshot.Transform3D.at(v(-0.005, 0.445 - 0.012 * p.pull, -0.105 + 0.022 * p.pull)).pitch(-0.42 - 0.22 * p.pull) }
+
+priv fn show(r: Rig, mut s: bloodshot.Scene3D, a: Pose, b: Pose) {
+    let one = a.place()
+    let two = b.place()
+    let red = plastic(v(0.79, 0.030, 0.022), 0.40)
+    let dark = plastic(v(0.020, 0.018, 0.022), 0.42)
+    let rubber = bloodshot.Material3D { albedo: v(0.017, 0.016, 0.018), roughness: 0.66, weather: bloodshot.Weathering { micro_bump: 0.2, roughness_breakup: 0.2, scale: 60.0 } }
+    let print = bloodshot.Material3D { albedo: v(0.62, 0.60, 0.58), roughness: 0.5 }
+    let seam = bloodshot.Material3D { albedo: v(0.012, 0.004, 0.005), roughness: 0.8 }
+    let metal = bloodshot.Material3D { albedo: v(0.33, 0.32, 0.34), metallic: 1.0, roughness: 0.3, anisotropy: 0.4 }
+    // The pressed part: still plastic, in the colour of a lit key.
+    let hot = bloodshot.Material3D { albedo: v(1.0, 0.50, 0.045), roughness: 0.3, clearcoat: 0.5, coat_roughness: 0.12 }
+    let up = std.f32.HALF_PI
+    let still = bloodshot.Transform3D {}
+    // Two halves with the seam of a real one between them.
+    let front = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0368))
+    let back = bloodshot.Transform3D.at(v(0.0, 0.0, -0.0368))
+    part(mut s, one, two, r.shell, front, front, red)
+    part(mut s, one, two, r.shell, back, back, red)
+    part(mut s, one, two, r.core, still, still, seam)
+    let print_at = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0918))
+    part(mut s, one, two, r.letters, print_at, print_at, print)
+    // R sits on the top edge, in front of ZR.
+    let r_at = bloodshot.Transform3D.at(v(-0.02, 0.492, -0.004))
+    part(mut s, one, two, r.shoulder, r_at, r_at, if a.lit == 3 { hot } else { dark })
+    for y in [0.395f32, -0.405] {
+        let screw = bloodshot.Transform3D.at(v(-0.2115, y, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.HALF_PI)
+        part(mut s, one, two, r.pin, screw, screw, metal)
+    }
+    for y in [0.23f32, -0.23] {
+        let sl = bloodshot.Transform3D.at(v(-0.2115, y, 0.0))
+        part(mut s, one, two, r.small, sl, sl, dark)
+    }
+    let ir = bloodshot.Transform3D.at(v(0.0, -0.507, 0.0))
+    part(mut s, one, two, r.lens, ir, ir, bloodshot.Material3D { albedo: v(0.01, 0.01, 0.012), roughness: 0.06 })
+    let side = bloodshot.Transform3D.at(v(-0.192, 0.0, -0.005))
+    part(mut s, one, two, r.rail, side, side, metal)
+    for (i, x, y) in [(0u8, 0.015f32, 0.345f32), (1, 0.087, 0.273), (2, 0.015, 0.201), (3, -0.057, 0.273)] {
+        let l = bloodshot.Transform3D.at(v(x, y, 0.072)).pitch(up)
+        part(mut s, one, two, r.cap, l, l, if a.lit == 4 && i == 0 { hot } else { dark })
+    }
+    let base = bloodshot.Transform3D.at(v(0.015, -0.035, 0.066)).pitch(up)
+    part(mut s, one, two, r.well, base, base, dark)
+    part(mut s, one, two, r.stick, lean(a), lean(b), if a.lit == 2 { hot } else { rubber })
+    part(mut s, one, two, r.zr, trigger(a), trigger(b), if a.lit == 1 { hot } else { dark })
+    let plus = bloodshot.Transform3D.at(v(-0.105, 0.415, 0.074))
+    part(mut s, one, two, r.bar, plus, plus, dark)
+    let across = plus.compose(bloodshot.Transform3D {}.rotated_about(v(0.0, 0.0, 1.0), up))
+    part(mut s, one, two, r.bar, across, across, dark)
+    let ring = bloodshot.Transform3D.at(v(-0.06, -0.225, 0.072)).pitch(up)
+    part(mut s, one, two, r.home, ring, ring, dark)
+    for i in 0u64..4 {
+        let l = bloodshot.Transform3D.at(v(-0.2115, -0.09 + 0.06 * i.to_f32(), -0.005))
+        part(mut s, one, two, r.led, l, l, if i == 0 { bloodshot.Material3D { emission: v(0.6, 3.0, 1.2) } } else { dark })
+    }
+}
+
+/// A dark room and four lamps, as a product is photographed: a wide key with a soft edge, a narrow
+/// strip that draws the outline, a light from above for the top edges and a little of a studio in
+/// the reflections. `stop` opens for the close-ups, so only the pressed part is sharp.
+priv fn studio(r: Rig, mut s: bloodshot.Scene3D, wall: bloodshot.V3, eye: bloodshot.V3, eye2: bloodshot.V3, aim: bloodshot.V3, stop: f32, key: f32) {
+    let one = bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.62, stop)
+    let two = bloodshot.Camera3D.photograph(eye2, aim, aim.sub(eye2).length(), 0.24, 0.62, stop)
+    s.begin_shutter(one, two, bloodshot.Trace3D {
+        spp: 64u32, bounces: 4u32, sample_key: .Some(77u64), denoise_passes: 3u32, exposure: 1.1
+        hdri: bloodshot.Environment3D { studio: true, strength: 0.16, rotation: 0.6 }
+    })
+    s.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.95, -0.9)), bloodshot.Material3D { albedo: wall, roughness: 0.55, clearcoat: 0.2, coat_roughness: 0.4 })
+    let up = v(0.0, 1.0, 0.0)
+    let to = v(aim.x + 0.3, aim.y, aim.z)
+    s.area_light(r.card, v(-2.9, 2.7, 3.3), to, up, 2.3, 2.9, v(118.0 * key, 112.0 * key, 104.0 * key))
+    s.area_light(r.card, v(3.3, 1.2, -0.9), to, up, 0.45, 3.4, v(120.0 * key, 78.0 * key, 80.0 * key))
+    s.area_light(r.card, v(0.6, 3.9, -0.4), to, v(0.0, 0.0, 1.0), 3.2, 0.7, v(60.0 * key, 56.0 * key, 62.0 * key))
+    s.area_light(r.card, v(-3.4, -0.2, 0.6), to, up, 0.4, 2.2, v(16.0 * key, 12.0 * key, 26.0 * key))
+}
+
+/// Night: one warm lamp over the table.
+priv fn bedside(r: Rig, mut s: bloodshot.Scene3D, dim: f32) {
+    let eye = v(0.0, 2.1, 5.3)
+    let aim = v(0.0, -0.35, 0.3)
+    let cam = bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.62, 11.0)
+    s.begin_shutter(cam, cam, bloodshot.Trace3D {
+        spp: 64u32, bounces: 4u32, sample_key: .Some(77u64), denoise_passes: 3u32, exposure: 1.1
+        hdri: bloodshot.Environment3D { studio: true, strength: 0.05, rotation: 0.6 }
+    })
+    s.instance(r.room, bloodshot.Transform3D.at(v(0.0, -0.95, -0.9)), bloodshot.Material3D { albedo: v(0.12, 0.022, 0.035), roughness: 0.42, clearcoat: 0.3, coat_roughness: 0.3 })
+    let to = v(0.7, -0.8, 0.5)
+    s.area_light(r.card, v(1.5, 2.5, 0.2), to, v(0.0, 0.0, 1.0), 0.8, 0.8, v(74.0 * dim, 48.0 * dim, 26.0 * dim))
+    s.area_light(r.card, v(-3.2, 1.6, -1.2), to, v(0.0, 1.0, 0.0), 0.5, 2.6, v(16.0, 18.0, 44.0))
+}
+
+/// The camera leans in slowly while a scene lasts.
+priv fn lean_in(t: u64, from: f64, long: f64, near: f32) -> bloodshot.V3 { v(0.0, 0.25, mix(6.3, near, ramp(t, from, long))) }
+
+// ── Flat things ─────────────────────────────────────────────────────────────────────────────────
+
+/// A line in tall letters that jumps in on its beat, from the left edge, and leaves on another.
+priv fn shout(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, id: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color, t: u64, come: f64, go: f64) {
+    if t < at(come) || t >= at(go) { return }
+    let u = ramp(t, come, 0.5)
+    let k = mix(0.8, 1.0, back_out(u))
+    stage.layer_begin(view, bloodshot.gpu.LayerTransform { anchor_x: x, anchor_y: y + size, sx: k, sy: k, ty: (1.0 - out(u)) * 40.0, opacity: ui.clamp01(u * 8.0) })
+    // The box around tall letters is wider than the letters: nothing visible leaves the frame.
+    stage.bleed_begin(view)
+    stage.type_line(mut view, id, text, bloodshot.StyledTextSpec { x: x, y: y, style: bloodshot.TypeStyle.new(size, TALL, ink) })
+    stage.bleed_end(view)
+    stage.layer_end(view)
+}
+
+/// The small voice under the big one.
+priv fn note(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, id: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color, t: u64, come: f64, go: f64) {
+    if t < at(come) || t >= at(go) { return }
+    let u = ramp(t, come, 0.5)
+    stage.layer_begin(view, bloodshot.gpu.LayerTransform { opacity: out(u), tx: (1.0 - out(u)) * -14.0 })
+    stage.type_line(mut view, id, text, bloodshot.StyledTextSpec { x: x, y: y, style: bloodshot.TypeStyle.new(size, ui.FACE_MONO, ink) })
+    stage.layer_end(view)
+}
+
+priv fn disc(mut view: ui.View<bloodshot.PreviewMsg>, id: str, x: f32, y: f32, r: f32, ink: ui.Color) {
+    if r <= 0.2 { return }
+    let _ = bloodshot.draw_panel(mut view, id, ui.Rect.new(x - r, y - r, 2.0 * r, 2.0 * r), bloodshot.PanelSpec { radius: r, fill: ink })
+}
+
+/// How the pointer feels: where it looks, how closed its eyes are, how sad it is.
+@derive(Copy)
+priv struct Mood { look_x: f32 = 0.0, look_y: f32 = 0.0, shut: f32 = 0.0, sad: f32 = 0.0 }
+
+/// The hero: a pointer with a face. Its tip is at `x`, `y`.
+priv fn arrow(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, id: str, x: f32, y: f32, size: f32, press: f32, ripple: f32, tilt: f32, mood: Mood) {
+    stage.bleed_begin(view)
+    let sk = bloodshot.Sketch.new()
+    bloodshot.draw_cursor(mut sk, bloodshot.CursorKind.Arrow, bloodshot.CursorSpec {
+        x: x, y: y, scale: size, click_down: press, ripple_progress: ripple, ripple_color: ui.Color.srgb(255, 74, 62, 0.9)
+    })
+    stage.record_dropped(sk.dropped.to_u64())
+    stage.layer_begin(view, bloodshot.gpu.LayerTransform { anchor_x: x + 5.0 * size, anchor_y: y + 14.0 * size, rotate_deg: tilt })
+    let g = bloodshot.place(mut view, "${id}_p", 0.0, 0.0, 960.0, 540.0)
+    view.canvas(id, ui.Size { w: 960.0, h: 540.0 }) { mut k, _ => let _ = bloodshot.paint_sketch(sk, mut k) }
+    view.end(move g)
+    let k = size * (1.0 - 0.14 * press)
+    for i in 0u64..2 {
+        let ex = x + k * (2.7 + 3.5 * i.to_f32())
+        let ey = y + k * (9.0 + 0.5 * i.to_f32())
+        let open = 1.0 - mood.shut
+        let w = 1.45 * k
+        let h = std.f32.max(0.32 * k, 1.6 * k * open)
+        let _ = bloodshot.draw_panel(mut view, "$id-e$i", ui.Rect.new(ex - w, ey - h, 2.0 * w, 2.0 * h), bloodshot.PanelSpec { radius: std.f32.min(w, h), fill: cream() })
+        if open > 0.45 { disc(mut view, "$id-p$i", ex + mood.look_x * 0.55 * k, ey + mood.look_y * 0.55 * k + 0.35 * k * mood.sad, 0.72 * k, ink()) }
+        // A lid that falls when it is sad.
+        if mood.sad > 0.02 && open > 0.45 {
+            let _ = bloodshot.draw_panel(mut view, "$id-l$i", ui.Rect.new(ex - w - 0.3 * k, ey - h - 0.3 * k, 2.0 * w + 0.6 * k, 1.5 * k * mood.sad + 0.3 * k), bloodshot.PanelSpec { radius: 0.3 * k, fill: ink() })
+        }
+    }
+    stage.layer_end(view)
+    stage.bleed_end(view)
+}
+
+/// A drop of blood that grows until it is the whole screen, just before a cut.
+priv fn drop_wipe(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, cut: f64, x: f32, y: f32, ink: ui.Color) {
+    let long = 0.5
+    if t < at(cut - long) || t >= at(cut) { return }
+    let u = ramp(t, cut - long, long)
+    stage.bleed_begin(view)
+    for i in 0u64..9 {
+        let a = i.to_f32() * 0.698 + 0.4
+        let far = 330.0 * out(ui.clamp01(u * 1.6)) * (0.6 + 0.4 * (i % 3).to_f32())
+        disc(mut view, "w$i", x + std.f32.cos(a) * far, y + std.f32.sin(a) * far * 0.8, 34.0 * std.f32.sin(ui.clamp01(u * 1.25) * std.f32.PI) * (0.6 + 0.3 * (i % 2).to_f32()), ink)
+    }
+    disc(mut view, "wall", x, y, 1120.0 * u * u * u + 60.0 * ui.clamp01(u * 5.0), ink)
+    stage.bleed_end(view)
+}
+
+/// The other side of the cut: the drop opens like an eye.
+priv fn drop_open(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, cut: f64, ink: ui.Color) {
+    let u = ramp(t, cut, 0.45)
+    if t < at(cut) || u >= 1.0 { return }
+    stage.bleed_begin(view)
+    let h = 560.0 * out(u)
+    let _ = bloodshot.draw_panel(mut view, "lid-a", ui.Rect.new(-20.0, -20.0 - h, 1000.0, 580.0), bloodshot.PanelSpec { fill: ink })
+    stage.bleed_end(view)
+}
+
+/// It blinks every now and then, like everybody.
+priv fn blink(t: u64) -> f32 {
+    let s = bloodshot.secs(t)
+    let u = (s - 2.3 * std.f32.floor(s / 2.3)) / 0.16
+    if u < 1.0 { std.f32.sin(u * std.f32.PI) } else { 0.0 }
+}
+
+priv fn desktop(mut view: ui.View<bloodshot.PreviewMsg>, x: f32, y: f32, w: f32, h: f32) {
+    let _ = bloodshot.draw_panel(mut view, "desk", ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius: 20.0, fill: cream() })
+    let _ = bloodshot.draw_panel(mut view, "bar", ui.Rect.new(x + 16.0, y + 14.0, w - 32.0, 12.0), bloodshot.PanelSpec { radius: 6.0, fill: c(236, 214, 200) })
+}
+
+// ── The scenes ──────────────────────────────────────────────────────────────────────────────────
+
+/// Where the pointer goes in the third scene: beat, and place on the desk.
+priv const HITS: [(f64, f32, f32); 7] = [
+    (16.0, 0.28, 0.34), (17.0, 0.76, 0.28), (18.0, 0.52, 0.64), (19.0, 0.84, 0.74), (20.0, 0.18, 0.72), (21.0, 0.62, 0.40), (22.0, 0.38, 0.52),
+]
+
+/// Between two circles the hand hurries, stops just before the beat, and pulls.
+priv fn aimed(t: u64) -> (f32, f32) {
+    let x: f32 = 0.5
+    let y: f32 = 0.95
+    for (beat, hx, hy) in HITS {
+        let u = inout(ramp(t, beat - 0.86, 0.74))
+        x = mix(x, hx, u)
+        y = mix(y, hy, u)
+    }
+    (x, y)
+}
+
+priv fn pulled(t: u64) -> f32 {
+    let p: f32 = 0.0
+    for (beat, _, _) in HITS { p = std.f32.max(p, bloodshot.ramp(t, at(beat - 0.08), at(0.08)) * (1.0 - ramp(t, beat + 0.1, 0.2))) }
+    p
+}
+
+/// The four tricks change colour with every bar.
+priv fn trick_of(t: u64) -> u64 { std.num.min<u64>((t - std.num.min<u64>(t, at(34.0))) / at(2.0), 3) }
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let next = t + (stage.shutter_s * 1.0e9).to_u64()
+        // Scenes with the controller are lit rooms and bring their own background.
+        let flat = if t < at(6.0) { cream() } else if within(t, 24.0, 34.0) { blood() } else if within(t, 42.0, 50.0) { cream() } else { ui.Color.clear() }
+        let ground = view.style(ui.Style { bg: .Some(flat) })
+        view.stack("root", ui.Box { style: ground, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut view =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.13, bloom_threshold: 1.1, bloom_intensity: 0.05, bloom_radius_px: 18.0, vignette: 0.05 })
+            if t < at(6.0) { boring(mut stage, mut view, t) }
+            else if t < at(14.0) { hello(r, mut stage, mut view, t, next) }
+            else if t < at(24.0) { wrist(r, mut stage, mut view, t, next) }
+            else if t < at(34.0) { sinking(mut stage, mut view, t) }
+            else if t < at(42.0) { tricks(r, mut stage, mut view, t, next) }
+            else if t < at(50.0) { numbers(mut stage, mut view, t) }
+            else if t < at(57.0) { nap(r, mut stage, mut view, t, next) }
+            else { card(r, mut stage, mut view, t, next) }
+            drop_wipe(mut stage, mut view, t, 6.0, 780.0, 300.0, blood())
+            drop_open(mut stage, mut view, t, 6.0, blood())
+            drop_wipe(mut stage, mut view, t, 14.0, 470.0, 420.0, ink())
+            drop_open(mut stage, mut view, t, 14.0, ink())
+            drop_wipe(mut stage, mut view, t, 24.0, 590.0, 330.0, blood())
+            drop_wipe(mut stage, mut view, t, 34.0, 740.0, 200.0, ink())
+            drop_open(mut stage, mut view, t, 34.0, ink())
+            drop_wipe(mut stage, mut view, t, 42.0, 800.0, 260.0, cream())
+            drop_wipe(mut stage, mut view, t, 50.0, 790.0, 260.0, blood())
+            drop_open(mut stage, mut view, t, 50.0, blood())
+            drop_wipe(mut stage, mut view, t, 57.0, 300.0, 330.0, blood())
+            drop_open(mut stage, mut view, t, 57.0, blood())
+        }
+    }
+}
+
+priv fn boring(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    shout(mut stage, mut view, "a1", "YOUR MOUSE", 52.0, 118.0, 118.0, ink(), t, 0.0, 3.0)
+    shout(mut stage, mut view, "a2", "NEEDS A DESK.", 52.0, 252.0, 118.0, blood(), t, 1.0, 3.0)
+    shout(mut stage, mut view, "a3", "YOUR COUCH", 52.0, 118.0, 118.0, ink(), t, 3.0, 6.0)
+    shout(mut stage, mut view, "a4", "DISAGREES.", 52.0, 252.0, 118.0, blood(), t, 4.0, 6.0)
+    let s = bloodshot.secs(t)
+    let nervous = ramp(t, 4.6, 1.2)
+    let jump = std.f32.abs(std.f32.sin(ramp(t, 3.0, 0.7) * std.f32.PI)) * 34.0
+    let glance = if t < at(1.0) { 0.0 } else if t < at(2.2) { -1.0 } else if t < at(3.0) { 0.9 } else { -0.9 }
+    arrow(mut stage, mut view, "hero", 742.0 + nervous * 3.0 * std.f32.sin(s * 60.0), 178.0 - jump, 10.5, 0.0, 0.0, 5.0 * std.f32.sin(s * 2.1), Mood { look_x: glance, shut: blink(t) })
+}
+
+priv fn hello_pose(t: u64) -> Pose {
+    let u = ramp(t, 6.0, 2.0)
+    let s = bloodshot.secs(t)
+    let land = back_out(ramp(t, 6.4, 1.6))
+    Pose {
+        x: 1.12, y: mix(2.6, -0.02, land) + 0.03 * std.f32.sin(s * 2.4), z: 0.2, size: 1.72
+        yaw: mix(-9.4, -0.5, out(u)) + 0.1 * std.f32.sin(s * 1.7), pitch: mix(1.2, 0.14, out(u)), roll: mix(1.4, 0.2, out(u))
+        pull: ramp(t, 12.0, 0.12) * (1.0 - ramp(t, 12.3, 0.2)), lit: if within(t, 12.0, 12.6) { 1 } else { 0 }
+    }
+}
+
+priv fn hello(r: Rig, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, next: u64) {
+    studio(r, mut stage.scene3d, v(0.011, 0.007, 0.010), lean_in(t, 6.0, 8.0, 5.7), lean_in(next, 6.0, 8.0, 5.7), v(0.0, 0.0, 0.0), 16.0, 1.0)
+    show(r, mut stage.scene3d, hello_pose(t), hello_pose(next))
+    shout(mut stage, mut view, "h1", "I TAUGHT", 52.0, 74.0, 112.0, cream(), t, 8.0, 14.0)
+    shout(mut stage, mut view, "h2", "A JOY-CON", 52.0, 202.0, 112.0, neon(), t, 9.0, 14.0)
+    shout(mut stage, mut view, "h3", "TO POINT.", 52.0, 330.0, 112.0, cream(), t, 10.0, 14.0)
+    if t >= at(11.0) {
+        let u = out(ramp(t, 11.0, 0.8))
+        arrow(mut stage, mut view, "hero", mix(620.0, 452.0, u), mix(620.0, 398.0, u), 5.2, ramp(t, 11.95, 0.1) * (1.0 - ramp(t, 12.2, 0.2)), ramp(t, 12.0, 0.8), 0.0, Mood { look_x: 0.7, look_y: -0.6 })
+    }
+}
+
+priv fn wrist_pose(t: u64) -> Pose {
+    let (x, y) = aimed(t)
+    let p = pulled(t)
+    Pose { x: -1.5, y: 0.02, z: 0.0, size: 1.5, yaw: 0.35 + (x - 0.5) * 1.5, pitch: 0.1 + (y - 0.5) * 1.1, roll: (0.5 - x) * 0.4, pull: p, lit: if p > 0.25 { 1 } else { 0 } }
+}
+
+priv fn wrist(r: Rig, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, next: u64) {
+    studio(r, mut stage.scene3d, v(0.070, 0.005, 0.015), lean_in(t, 14.0, 10.0, 5.9), lean_in(next, 14.0, 10.0, 5.9), v(0.0, 0.0, 0.0), 16.0, 1.0)
+    show(r, mut stage.scene3d, wrist_pose(t), wrist_pose(next))
+    let (dx, dy, dw, dh): (f32, f32, f32, f32) = (388.0, 150.0, 528.0, 342.0)
+    let rise = (1.0 - out(ramp(t, 14.0, 0.9))) * 390.0
+    stage.bleed_begin(view)
+    desktop(mut view, dx, dy + rise, dw, dh)
+    let i = 0u64
+    for (beat, hx, hy) in HITS {
+        let x = dx + dw * hx
+        let y = dy + dh * hy + rise
+        let size: f32 = 30.0 - 1.8 * i.to_f32()
+        if t < at(beat) { disc(mut view, "d$i", x, y, size * back_out(ramp(t, 14.8 + 0.12 * i.to_f64(), 0.5)), if i % 2 == 0 { blood() } else { neon() }) }
+        else {
+            // It bursts into eight drops.
+            let u = ramp(t, beat, 0.8)
+            if u < 1.0 {
+                for q in 0u64..8 {
+                    let a = q.to_f32() * 0.7854 + i.to_f32()
+                    disc(mut view, "b${i}_$q", x + std.f32.cos(a) * 58.0 * out(u), y + std.f32.sin(a) * 58.0 * out(u) + 26.0 * u * u, 8.5 * (1.0 - u), if q % 2 == 0 { neon() } else { blood() })
+                }
+            }
+        }
+        i += 1
+    }
+    stage.bleed_end(view)
+    let (x, y) = aimed(t)
+    arrow(mut stage, mut view, "hero", dx + dw * x, dy + dh * y + rise, 3.6, pulled(t), 0.0, 0.0, Mood { look_x: 0.3, shut: blink(t) })
+    shout(mut stage, mut view, "t1", "TURN YOUR WRIST.", 388.0, 42.0, 76.0, cream(), t, 14.3, 18.5)
+    shout(mut stage, mut view, "t2", "PULL THE TRIGGER.", 388.0, 42.0, 76.0, neon(), t, 18.5, 24.0)
+}
+
+/// The true story of the first version: it took slow hands for an error and let the pointer sink.
+priv fn sinking(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    shout(mut stage, mut view, "s1", "VERSION ONE", 52.0, 60.0, 96.0, cream(), t, 24.0, 27.5)
+    shout(mut stage, mut view, "s1b", "HAD FEELINGS.", 52.0, 170.0, 96.0, ink(), t, 25.0, 27.5)
+    shout(mut stage, mut view, "s2", "IT SANK.", 52.0, 60.0, 96.0, cream(), t, 27.5, 30.5)
+    shout(mut stage, mut view, "s2b", "EVERY. TIME.", 52.0, 170.0, 96.0, ink(), t, 28.5, 30.5)
+    shout(mut stage, mut view, "s3", "260 CLICKS", 52.0, 60.0, 96.0, cream(), t, 30.5, 34.0)
+    shout(mut stage, mut view, "s3b", "LATER…", 52.0, 170.0, 96.0, ink(), t, 31.0, 34.0)
+    let press = bloodshot.ramp(t, at(31.92), at(0.08)) * (1.0 - ramp(t, 32.12, 0.25))
+    let done = t >= at(32.0)
+    let k = 1.0 - 0.05 * press
+    let (bx, by): (f32, f32) = (736.0, 178.0)
+    let (w, h): (f32, f32) = (300.0 * k, 104.0 * k)
+    let _ = bloodshot.draw_panel(mut view, "save", ui.Rect.new(bx - w * 0.5, by - h * 0.5, w, h), bloodshot.PanelSpec { radius: 30.0, fill: if done { ink() } else { cream() } })
+    let words = if done { "FIXED." } else { "CLICK ME" }
+    stage.type_line(mut view, "label", words, bloodshot.StyledTextSpec { x: bx - (if done { 66.0 } else { 88.0 }), y: by - 37.0, style: bloodshot.TypeStyle.new(56.0, TALL, if done { cream() } else { blood() }) })
+    // Up with hope, down with gravity, twice; then straight to the point.
+    let hope = out(ramp(t, 24.6, 1.0)) - inout(ramp(t, 25.8, 1.9)) + 0.86 * out(ramp(t, 27.8, 0.7)) - 0.86 * inout(ramp(t, 28.6, 1.9)) + out(ramp(t, 31.0, 0.7))
+    let sad = ramp(t, 25.8, 1.2) * (1.0 - ramp(t, 27.7, 0.3)) + ramp(t, 28.7, 1.2) * (1.0 - ramp(t, 30.9, 0.3))
+    arrow(mut stage, mut view, "hero", bx + 6.0, 384.0 - 180.0 * hope, 7.6, press, ramp(t, 32.0, 0.9), sad * 38.0, Mood { look_y: mix(-0.8, 0.8, sad), look_x: -0.2, sad: sad, shut: blink(t) * (1.0 - sad) })
+    note(mut stage, mut view, "why", "It took slow hands for a broken sensor.", 54.0, 300.0, 19.0, cream(), t, 28.5, 30.5)
+    if done {
+        for q in 0u64..18 {
+            let u = ramp(t, 32.0, 1.6)
+            let a = q.to_f32() * 0.349 + 0.2
+            let far = 150.0 + 60.0 * (q % 3).to_f32()
+            disc(mut view, "c$q", bx + std.f32.cos(a) * far * out(u) * 1.15, by + std.f32.sin(a) * far * out(u) * 0.8 + 90.0 * u * u, 9.0 * (1.0 - u), if q % 3 == 0 { cream() } else if q % 3 == 1 { neon() } else { rose() })
+        }
+    }
+}
+
+priv fn trick_eye(t: u64) -> bloodshot.V3 { let n = trick_of(t); v(0.0, 0.2, mix(5.3, 4.8, ramp(t, 34.0 + 2.0 * n.to_f64(), 2.0))) }
+
+/// Each trick is a close-up of the part that does it.
+priv fn tricks_pose(t: u64) -> Pose {
+    let n = trick_of(t)
+    let start = 34.0 + 2.0 * n.to_f64()
+    let u = back_out(ramp(t, start, 0.6))
+    let s = bloodshot.secs(t)
+    let turn: f32 = if n % 2 == 0 { 1.0 } else { -1.0 }
+    let top = n == 0 || n == 2
+    Pose {
+        x: 1.22, y: if n == 1 { 0.08 } else if n == 3 { -0.84 } else { -1.0 }, z: 0.3, size: 2.9
+        yaw: mix(-1.5 * turn, -0.36 + 0.14 * turn, u), pitch: if top { 0.95 } else { 0.2 }, roll: 0.16 * turn
+        pull: if n == 0 { ramp(t, start + 0.5, 0.15) } else { 0.0 }, lean_y: if n == 1 { std.f32.sin(s * 12.5) } else { 0.0 }
+        lit: if n == 0 && t >= at(start + 0.5) { 1 } else if n == 2 && t >= at(start + 0.8) { 3 } else if n == 1 { 2 } else if n == 3 && t >= at(start + 0.8) { 4 } else { 0 }
+    }
+}
+
+priv fn tricks(r: Rig, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, next: u64) {
+    let dark = trick_of(t) % 2 == 1
+    studio(r, mut stage.scene3d, if dark { v(0.011, 0.007, 0.010) } else { v(0.070, 0.005, 0.015) }, trick_eye(t), trick_eye(next), v(0.0, 0.0, if trick_of(t) % 2 == 0 { 1.25 } else { 0.55 }), 5.6, 0.9)
+    show(r, mut stage.scene3d, tricks_pose(t), tricks_pose(next))
+    let i = 0u64
+    for (big, small) in [("DRAG.", "Hold ZR and move"), ("SCROLL.", "Push the stick"), ("RIGHT-CLICK.", "Tap R"), ("SEE IT ALL.", "X opens Mission Control")] {
+        let b = 34.0 + 2.0 * i.to_f64()
+        shout(mut stage, mut view, "k$i", big, 52.0, 158.0, if i == 2 { 124.0 } else { 146.0 }, if i % 2 == 1 { neon() } else { cream() }, t, b, b + 2.0)
+        note(mut stage, mut view, "m$i", small, 56.0, 350.0, 22.0, rose(), t, b + 0.25, b + 2.0)
+        i += 1
+    }
+}
+
+priv fn numbers(mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    note(mut stage, mut view, "n0", "MEASURED WITH A REAL ONE", 54.0, 52.0, 17.0, blood(), t, 42.1, 50.0)
+    let i = 0u64
+    for (big, small) in [("0 PX", "of drift on a table"), ("9 US", "of work per report"), ("10 MB", "of memory")] {
+        let b = 42.5 + 1.5 * i.to_f64()
+        let y = 88.0 + 132.0 * i.to_f32()
+        shout(mut stage, mut view, "n$i-a", if i == 1 { "9 µs" } else { big }, 52.0, y, 112.0, if i == 1 { blood() } else { ink() }, t, b, 50.0)
+        note(mut stage, mut view, "n$i-b", small, 330.0, y + 74.0, 22.0, soft(), t, b + 0.3, 50.0)
+        i += 1
+    }
+    let s = bloodshot.secs(t)
+    let come = out(ramp(t, 45.9, 0.8))
+    arrow(mut stage, mut view, "hero", mix(1010.0, 742.0, come), 178.0 - 40.0 * std.f32.sin(ramp(t, 47.5, 0.5) * std.f32.PI), 10.5, 0.0, 0.0, 4.0 * std.f32.sin(s * 3.0), Mood { look_x: -1.0, look_y: -0.2, shut: blink(t) })
+}
+
+priv fn nap_pose(t: u64) -> Pose {
+    let fall = ramp(t, 50.0, 1.0)
+    let s = bloodshot.secs(t)
+    let breath = 0.014 * std.f32.sin(s * 3.1) * ramp(t, 51.5, 1.0)
+    Pose { x: 0.55, y: mix(1.5, -0.80, fall * fall), z: 0.5, size: 1.7 + breath, yaw: 0.0, pitch: mix(-0.4, -1.5708, out(fall)), roll: mix(0.2, -1.05, out(fall)) }
+}
+
+priv fn nap(r: Rig, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, next: u64) {
+    bedside(r, mut stage.scene3d, mix(1.0, 0.42, ramp(t, 53.2, 1.6)))
+    show(r, mut stage.scene3d, nap_pose(t), nap_pose(next))
+    shout(mut stage, mut view, "p1", "PUT IT DOWN.", 52.0, 40.0, 104.0, cream(), t, 51.0, 53.2)
+    shout(mut stage, mut view, "p2", "IT TAKES A NAP.", 52.0, 40.0, 104.0, neon(), t, 53.2, 57.0)
+    let s = bloodshot.secs(t)
+    let come = out(ramp(t, 51.6, 1.0))
+    let sleepy = ramp(t, 53.2, 0.8)
+    arrow(mut stage, mut view, "hero", mix(-120.0, 196.0, come), mix(262.0, 296.0, sleepy) + 3.0 * std.f32.sin(s * 3.1), 8.4, 0.0, 0.0, mix(6.0 * std.f32.sin(s * 9.0) * (1.0 - come), 78.0, back_out(sleepy)), Mood { look_x: 0.9, shut: std.f32.max(sleepy, blink(t)) })
+    for i in 0u64..3 {
+        let u = ramp(t, 54.0 + 0.7 * i.to_f64(), 2.2)
+        if u > 0.0 && u < 1.0 {
+            stage.layer_begin(view, bloodshot.gpu.LayerTransform { opacity: ui.clamp01(u * 6.0) * (1.0 - u), tx: 14.0 * std.f32.sin(u * 7.0), ty: -80.0 * u })
+            stage.type_line(mut view, "z$i", "Z", bloodshot.StyledTextSpec { x: 330.0 + 44.0 * i.to_f32(), y: 250.0 - 24.0 * i.to_f32(), style: bloodshot.TypeStyle.new(44.0 + 14.0 * i.to_f32(), TALL, rose()) })
+            stage.layer_end(view)
+        }
+    }
+}
+
+priv fn card_pose(t: u64) -> Pose {
+    let s = bloodshot.secs(t)
+    let u = back_out(ramp(t, 57.0, 1.0))
+    Pose { x: 1.6, y: mix(-2.4, 0.0, u) + 0.035 * std.f32.sin(s * 2.2), z: 0.2, size: 1.7, yaw: -0.5 + 0.16 * std.f32.sin(s * 1.3), pitch: 0.12, roll: 0.16 }
+}
+
+priv fn card(r: Rig, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>, t: u64, next: u64) {
+    studio(r, mut stage.scene3d, v(0.070, 0.005, 0.015), lean_in(t, 57.0, 11.0, 5.9), lean_in(next, 57.0, 11.0, 5.9), v(0.0, 0.0, 0.0), 16.0, 1.0)
+    show(r, mut stage.scene3d, card_pose(t), card_pose(next))
+    shout(mut stage, mut view, "e1", "JOY-CON", 52.0, 66.0, 132.0, neon(), t, 58.0, 99.0)
+    shout(mut stage, mut view, "e2", "MOUSE", 52.0, 212.0, 132.0, cream(), t, 59.0, 99.0)
+    note(mut stage, mut view, "e3", "github.com/cethap/joycon-mouse", 56.0, 382.0, 25.0, cream(), t, 60.0, 99.0)
+    note(mut stage, mut view, "e4", "Free, open source, for Mac. App and film: 100% Blood.", 56.0, 426.0, 15.5, rose(), t, 61.0, 99.0)
+    note(mut stage, mut view, "e5", "Unofficial. Not affiliated with Nintendo.", 56.0, 486.0, 12.5, rose(), t, 61.5, 99.0)
+    let s = bloodshot.secs(t)
+    let come = back_out(ramp(t, 59.4, 0.8))
+    let tap = ramp(t, 60.9, 0.1) * (1.0 - ramp(t, 61.1, 0.2))
+    arrow(mut stage, mut view, "hero", 412.0, mix(620.0, 226.0, come), 6.6, tap, ramp(t, 61.0, 0.9), 4.0 * std.f32.sin(s * 2.4), Mood { look_x: 0.6, look_y: -0.2, shut: blink(t) })
+}
+
+// ── Sound ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn seconds(beat: f64) -> f64 { beat * 60.0 / BPM }
+
+/// A voice made from nothing: a tone that slides from one pitch to another, with a little wobble.
+priv fn slide(from: f64, to: f64, long: f64, wobble: f64, soft: f64) -> audio.Buffer {
+    let n = (long * 48000.0).to_u64()
+    let out = audio.Buffer.silent(48000u32, n)
+    let phase: f64 = 0.0
+    for i in 0u64..n {
+        let u = i.to_f64() / n.to_f64()
+        let s = i.to_f64() / 48000.0
+        let hz = from * std.f64.pow(to / from, u) * (1.0 + wobble * std.f64.sin(s * 36.0) * u)
+        phase += hz / 48000.0
+        let w = std.f64.sin(phase * std.f64.TAU)
+        let voice = w + soft * std.f64.sin(phase * 2.0 * std.f64.TAU) * 0.5 + soft * std.f64.sin(phase * 3.0 * std.f64.TAU) * 0.25
+        let env = std.f64.min(1.0, u * 24.0) * std.f64.min(1.0, (1.0 - u) * 7.0)
+        let x = (voice * env * 0.4).to_f32()
+        out.samples[i * 2] = x
+        out.samples[i * 2 + 1] = x
+    }
+    out
+}
+
+/// A drop: a quick chirp upwards that dies at once.
+priv fn drip(hz: f64) -> audio.Buffer {
+    let n: u64 = 7200
+    let out = audio.Buffer.silent(48000u32, n)
+    let phase: f64 = 0.0
+    for i in 0u64..n {
+        let u = i.to_f64() / n.to_f64()
+        phase += hz * (1.0 + 1.9 * u * u) / 48000.0
+        let x = (std.f64.sin(phase * std.f64.TAU) * std.f64.exp(-6.5 * u) * std.f64.min(1.0, u * 90.0) * 0.6).to_f32()
+        out.samples[i * 2] = x
+        out.samples[i * 2 + 1] = x
+    }
+    out
+}
+
+/// A small snore: a rumble in breaths, in and then a whistle out.
+@overflow(wrap)
+priv fn snore() -> audio.Buffer {
+    let n: u64 = 62400
+    let out = audio.Buffer.silent(48000u32, n)
+    let dice: u64 = 2027
+    let low: f64 = 0.0
+    let phase: f64 = 0.0
+    for i in 0u64..n {
+        let s = i.to_f64() / 48000.0
+        dice = dice * 6364136223846793005 + 1442695040888963407
+        let noise = (dice >> 33).to_f64() / 1073741824.0 - 1.0
+        low += (noise - low) * 0.06
+        let breath = if s < 0.7 { std.f64.sin(s / 0.7 * std.f64.PI) } else { 0.0 }
+        let rattle = 0.5 + 0.5 * std.f64.sin(s * std.f64.TAU * 27.0)
+        let away = if s > 0.75 { std.f64.sin((s - 0.75) / 0.55 * std.f64.PI) } else { 0.0 }
+        phase += (900.0 - 420.0 * std.f64.max(0.0, s - 0.75)) / 48000.0
+        let x = (low * 3.0 * breath * rattle + std.f64.sin(phase * std.f64.TAU) * 0.09 * std.f64.max(0.0, away)).to_f32()
+        out.samples[i * 2] = x * 0.75
+        out.samples[i * 2 + 1] = x
+    }
+    out
+}
+
+/// Dry and waiting at first; the band comes in with the controller, steps out for the sad part,
+/// and comes back when it is fixed.
+priv fn soundtrack(wav: str) -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    let long = at(68.0)
+    let sc = audio.Score.new(audio.Groove.straight(BPM), audio.Key.minor(9u8), long)
+    for (a, b) in [(3u32, 6u32), (9, 14)] {
+        sc.drums(audio.Rack.braun_kit(), .Kick, a, b, "x...x...x...x...", "9...8...9...8...")
+        sc.drums(audio.Rack.braun_kit(), .ClosedHat, a, b, "..x...x...x...x.", "..5...5...6...5.")
+        sc.drums(audio.Rack.braun_kit(), .Clap, a, b, "....x.......x...", "....7.......7...")
+        sc.bass(audio.Rack.warm_analog_sub(), a, b, "1.~.1.~.5.~.4.~.", "8.6.8.6.8.6.8.6.", 2, 20.0)
+        sc.pluck(audio.Rack.glass_fm_pluck(), a, b, "1..3..5.3..5..8.", "7..6..7.6..6..7.", 4)
+    }
+    sc.drums(audio.Rack.braun_kit(), .ClosedHat, 1u32, 2u32, "x...x...x...x...", "4...3...4...3...")
+    sc.bass(audio.Rack.warm_analog_sub(), 1u32, 2u32, "1.....1.........", "7.....6.........", 2, 20.0)
+    sc.pluck(audio.Rack.glass_fm_pluck(), 7u32, 8u32, "5...4...3...1...", "5...4...4...3...", 3)
+    sc.pluck(audio.Rack.glass_fm_pluck(), 15u32, 17u32, "1..3..5.3..5..8.", "5..4..5.4..4..5.", 4)
+    sc.bass(audio.Rack.warm_analog_sub(), 15u32, 17u32, "1.~.~.~.5.~.~.~.", "6.4.4.4.6.4.4.4.", 2, 20.0)
+    let tr = audio.sfx.Track.new(long, 48000u32)
+    tr.mix_buffer(sc.bounce_raw(audio.KitBank.empty()), 0, -7.5)
+    // Every cut: air pulls in, the drop lands.
+    for b in [6.0f64, 14.0, 24.0, 34.0, 42.0, 50.0, 57.0] {
+        tr.whoosh(at(b - 0.5), 300.0, 340.0, 3200.0, -0.6, 0.6, audio.sfx.FoleyLevel.Accent)
+        tr.mix_buffer(drip(190.0), at(b - 0.06), -3.0)
+        tr.stamp_thunk(at(b), 0.0, 0.3)
+    }
+    tr.add_cinema_impact(seconds(8.0), 1.0, -9.0)
+    // The hero looks around, blinks, trembles.
+    for (b, hz) in [(1.0f64, 520.0f64), (2.2, 660.0), (3.0, 420.0)] { tr.mix_buffer(drip(hz), at(b), -13.0) }
+    tr.mix_buffer(slide(300.0, 460.0, 0.55, 0.12, 0.3), at(4.7), -17.0)
+    for (beat, x, y) in HITS {
+        tr.mouse_click(at(beat - 0.04), x - 0.5, 0.34)
+        tr.mix_buffer(drip(560.0 - 260.0 * y.to_f64()), at(beat), -5.0)
+        tr.modal_pop(at(beat), 0.22)
+    }
+    tr.mouse_click(at(12.0), 0.1, 0.4)
+    // Sinking: up with hope, down with a groan, twice.
+    tr.mix_buffer(slide(240.0, 520.0, 0.42, 0.0, 0.2), at(24.7), -13.0)
+    tr.mix_buffer(slide(430.0, 118.0, 1.05, 0.05, 0.7), at(25.8), -9.0)
+    tr.mix_buffer(slide(230.0, 470.0, 0.32, 0.0, 0.2), at(27.8), -13.0)
+    tr.mix_buffer(slide(390.0, 92.0, 1.1, 0.07, 0.8), at(28.6), -8.0)
+    tr.mix_buffer(slide(300.0, 900.0, 0.3, 0.0, 0.1), at(31.05), -12.0)
+    tr.mouse_click(at(32.0), 0.0, 0.5)
+    tr.verify_chime(at(32.05), audio.sfx.FoleyLevel.Hero)
+    for i in 0u64..6 { tr.mix_buffer(drip(420.0 + 90.0 * i.to_f64()), at(32.15 + 0.13 * i.to_f64()), -11.0) }
+    // Tricks: each part sounds like itself.
+    for i in 0u64..4 { tr.stamp_thunk(at(34.0 + 2.0 * i.to_f64()), 0.0, 0.34) }
+    tr.lock_hit(at(34.5), 320.0, 0.2, audio.sfx.FoleyLevel.Accent)
+    for i in 0u64..6 { tr.cascade_tick(at(36.2 + 0.28 * i.to_f64()), i, 0.2, audio.sfx.FoleyLevel.Tactile) }
+    tr.mouse_click(at(38.9), 0.3, 0.5)
+    tr.key_press(at(40.8), 0.2, audio.sfx.FoleyLevel.Accent)
+    tr.whoosh(at(40.95), 380.0, 500.0, 2400.0, 0.4, -0.4, audio.sfx.FoleyLevel.Tactile)
+    for i in 0u64..3 {
+        let b = 42.5 + 1.5 * i.to_f64()
+        tr.stamp_thunk(at(b), -0.3, 0.4)
+        tr.mix_buffer(drip(300.0 + 120.0 * i.to_f64()), at(b), -8.0)
+    }
+    tr.mix_buffer(slide(360.0, 640.0, 0.2, 0.0, 0.1), at(47.5), -13.0)
+    // Down on the table, and to sleep.
+    tr.stamp_thunk(at(51.0), 0.2, 0.55)
+    tr.mix_buffer(slide(420.0, 190.0, 0.7, 0.03, 0.3), at(53.0), -14.0)
+    tr.mix_buffer(snore(), at(53.9), -7.0)
+    tr.mix_buffer(snore(), at(55.6), -9.0)
+    tr.mix_buffer(slide(330.0, 620.0, 0.22, 0.0, 0.1), at(59.4), -13.0)
+    tr.mouse_click(at(61.0), 0.0, 0.5)
+    tr.mix_buffer(drip(480.0), at(61.0), -6.0)
+    tr.verify_chime(at(61.05), audio.sfx.FoleyLevel.Accent)
+    bloodshot.write_wav_i16(wav, tr.master_clean(-14.5, -1.3))?
+    wav.clone()
+}
+
+priv fn build(wav: Option<str>) -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Rig {
+        shell: g.add(bloodshot.Mesh3D.extrude_polygon(outline(0.0), [], bloodshot.ExtrudeOptions { depth: 0.0715, bevel: 0.026, bevel_segments: 8u32, centered: true }))
+        core: g.add(bloodshot.Mesh3D.extrude_polygon(outline(0.006), [], bloodshot.ExtrudeOptions { depth: 0.10, bevel: 0.004, bevel_segments: 2u32, centered: true }))
+        shoulder: g.add(bloodshot.Mesh3D.slab_segs(v(0.25, 0.05, 0.088), 0.022, 7)), letters: g.add(letters())
+        pin: g.add(bloodshot.Mesh3D.cylinder(0.0085, 0.006, 24, true)), small: g.add(bloodshot.Mesh3D.slab_segs(v(0.012, 0.085, 0.034), 0.005, 4))
+        lens: g.add(bloodshot.Mesh3D.slab_segs(v(0.07, 0.012, 0.05), 0.004, 3))
+        rail: g.add(bloodshot.Mesh3D.slab_segs(v(0.034, 0.93, 0.082), 0.012, 4))
+        cap: g.add(bloodshot.Mesh3D.lathe([bloodshot.profile3d(0.0, -0.01), bloodshot.profile3d(0.034, -0.01), bloodshot.profile3d(0.034, 0.012), bloodshot.profile3d(0.029, 0.018), bloodshot.profile3d(0.0, 0.019)], 40))
+        well: g.add(bloodshot.Mesh3D.ring(0.052, 0.088, 0.02, 0.005, 72))
+        stick: g.add(stick_mesh())
+        zr: g.add(bloodshot.Mesh3D.slab_segs(v(0.27, 0.085, 0.125), 0.036, 6))
+        bar: g.add(bloodshot.Mesh3D.slab_segs(v(0.05, 0.013, 0.012), 0.004, 3))
+        home: g.add(bloodshot.Mesh3D.ring(0.018, 0.032, 0.014, 0.004, 40))
+        led: g.add(bloodshot.Mesh3D.slab_segs(v(0.006, 0.018, 0.018), 0.002, 2))
+        room: g.add(bloodshot.Mesh3D.cyclorama(40.0, 12.0, -5.0, 3.0, 14.0)), card: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    for (beat, name) in [(0.0f64, "Desk"), (6.0, "Hello"), (14.0, "Wrist"), (24.0, "Sinking"), (34.0, "Tricks"), (42.0, "Numbers"), (50.0, "Nap"), (57.0, "Card")] {
+        seq.seek(at(beat))
+        let _ = seq.beat(name)
+    }
+    seq.seek(at(68.0))
+    let clips: Vec<bloodshot.AudioClip> = match wav { .Some(path) => [bloodshot.AudioClip.single(soundtrack(path)?)], .None => [] }
+    bloodshot.Scene<Rig> {
+        title: "Joy-Con Mouse", duration_ns: at(68.0), rig: rig, geometry: move g, tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60(), audio: clips
+        fonts: [bloodshot.FontSpec { slot: TALL, spec: "assets/fonts/anton.ttf" }]
+        holds: [bloodshot.Span { start_ns: at(62.5), end_ns: at(68.0) }]
+        cuts: [at(6.0), at(14.0), at(24.0), at(34.0), at(36.0), at(38.0), at(40.0), at(42.0), at(50.0), at(57.0)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        if !opts.uses_audio() { return bloodshot.run_scene_cli(build(.None)?, opts) }
+        let (pid, nonce) = std.sys.Fs.temp_seed("joycon-mouse")
+        let wav = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "joycon-mouse-${pid}-${nonce}.wav")
+        defer { std.sys.Fs.remove(wav) ?? () }
+        bloodshot.run_scene_cli(build(.Some(wav.clone()))?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("Joy-Con Mouse: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}

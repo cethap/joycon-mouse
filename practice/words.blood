@@ -1,0 +1,19 @@
+/// Everything the window says, in the language of the Mac.
+namespace practice
+
+@derive(Copy, Eq, Show) pub enum Lang { English, Spanish }
+
+pub fn Lang.say(l: Lang, english: str, spanish: str) -> str {
+    if l == Lang.Spanish { spanish.clone() } else { english.clone() }
+}
+
+/// The first language of the list macOS keeps, such as `( "es-CO", "en-US" )`.
+pub fn Lang.of_list(text: str) -> Lang {
+    for word in text.split("\"") {
+        if word.starts_with("es") { return Lang.Spanish }
+        if word.len() >= 2 && word.byte(0) >= 97 && word.byte(0) <= 122 { return Lang.English }
+    }
+    // Without quotes there is only one: es-CO.
+    for line in text.lines() { if line.trim().starts_with("es") { return Lang.Spanish } }
+    Lang.English
+}

@@ -1,0 +1,157 @@
+/// The first minutes with a new mouse: what is missing now, and nothing else.
+namespace practice
+
+/// What the mouse says about itself in `status.json`.
+@derive(Copy, Eq, Show, std.Json) pub struct SeatStatus { pub here: bool = false, pub battery: u8 = 0, pub calibrated: bool = false }
+@derive(Copy, Eq, Show, std.Json) pub struct Status {
+    pub running: bool = false
+    pub paused: bool = false
+    pub left: SeatStatus = SeatStatus {}
+    pub right: SeatStatus = SeatStatus {}
+}
+
+pub fn Status.any_here(s: Status) -> bool { s.left.here || s.right.here }
+pub fn Status.any_ready(s: Status) -> bool { (s.left.here && s.left.calibrated) || (s.right.here && s.right.calibrated) }
+/// The battery of the one that is connected; the right one if both are.
+pub fn Status.battery(s: Status) -> u8 { if s.right.here { s.right.battery } else { s.left.battery } }
+
+@derive(Copy, Eq, Show) pub enum Step { Allow, Connect, Rest, Try, Done }
+
+/// The first thing that is not done yet. Later steps can be true before earlier ones.
+pub fn step_now(allowed: bool, status: Status, tried: bool) -> Step {
+    if !allowed { return Step.Allow }
+    if !status.any_here() { return Step.Connect }
+    if !status.any_ready() { return Step.Rest }
+    if !tried { return Step.Try }
+    Step.Done
+}
+
+pub fn Step.number(s: Step) -> u64 { match s { .Allow => 1, .Connect => 2, .Rest => 3, .Try => 4, .Done => 5 } }
+
+priv fn Step.title(s: Step, l: Lang) -> str {
+    match s {
+        .Allow => l.say("Let it move the pointer", "Déjalo mover la flecha")
+        .Connect => l.say("Connect a Joy-Con", "Conecta un Joy-Con")
+        .Rest => l.say("Put it down for 3 seconds", "Déjalo quieto 3 segundos")
+        .Try => l.say("Point and click", "Apunta y haz clic")
+        .Done => l.say("Ready", "Listo")
+    }
+}
+
+/// Where the guide points at on the drawing.
+@derive(Copy, Eq) priv enum Spot2 { None, Sync, Trigger }
+
+fn guide(g: Game, mut v: ui.View<Msg>, look: Look) {
+    let now = step_now(g.allowed, g.status, g.tried)
+    let l = g.lang
+    v.row("guide", ui.Box { h: .Fill, gap: 56.0, pad: ui.Insets { left: 48.0, top: 40.0, right: 48.0, bottom: 36.0 } }) { mut v =>
+        v.col("steps", ui.Box { w: .Fixed(330.0), h: .Fill, gap: 12.0 }) { mut v =>
+            for s in [Step.Allow, Step.Connect, Step.Rest, Step.Try] { step_row(s, now, l, mut v, look) }
+            v.space()
+            v.col("skip", ui.Box { w: .Hug, style: look.quiet_button }) { mut v =>
+                v.on_click(Msg.Skip)
+                v.text("t", l.say("Skip the guide", "Saltar la guía"), look.small)
+            }
+        }
+        v.col("what", ui.Box { h: .Fill, gap: 16.0, style: look.card }) { mut v =>
+            match now {
+                .Allow => allow(l, mut v, look)
+                .Connect => {
+                    v.text("title", l.say("Wake it up, or pair it once", "Despiértalo, o empareja una vez"), look.big)
+                    line(mut v, "1", l.say("Paired already? Press any button on it.", "¿Ya lo emparejaste? Presiona cualquier botón."), look.line)
+                    line(mut v, "2", l.say("New? Hold the small round button on its rail until the lights run.", "¿Nuevo? Mantén el botoncito redondo del riel hasta que corran las luces."), look.line)
+                    line(mut v, "3", l.say("Then choose Joy-Con in Bluetooth settings.", "Luego elige Joy-Con en los ajustes de Bluetooth."), look.line)
+                    v.row("buttons", ui.Box { gap: 14.0 }) { mut v => press(mut v, "bt", l.say("Open Bluetooth settings", "Abrir ajustes de Bluetooth"), Msg.Bluetooth, look) }
+                    waiting(mut v, l.say("Looking for a Joy-Con…", "Buscando un Joy-Con…"), look)
+                    joycon(mut v, Spot2.Sync, look)
+                }
+                .Rest => {
+                    v.text("title", l.say("Leave it on the table and let go", "Déjalo en la mesa y suéltalo"), look.big)
+                    line(mut v, "1", l.say("It is learning what “not moving” feels like.", "Está aprendiendo cómo se siente “no moverse”."), look.line)
+                    line(mut v, "2", l.say("Only the first time. If the pointer ever drifts, do it again.", "Solo la primera vez. Si algún día la flecha se desvía, repítelo."), look.line)
+                    waiting(mut v, l.say("Waiting for it to be still…", "Esperando a que esté quieto…"), look)
+                    joycon(mut v, Spot2.None, look)
+                }
+                .Try => {
+                    v.text("title", l.say("Turn your wrist. Pop the circle with ZR.", "Gira la muñeca. Revienta el círculo con ZR."), look.big)
+                    line(mut v, "1", l.say("On the left Joy-Con it is ZL.", "En el Joy-Con izquierdo es ZL."), look.line)
+                    v.row("both", ui.Box { gap: 60.0, align: .Center }) { mut v =>
+                        joycon(mut v, Spot2.Trigger, look)
+                        v.col("pop", ui.Box { w: .Fixed(110.0), h: .Fixed(110.0), style: look.dot }) { mut v => v.on_click(Msg.Popped) }
+                    }
+                }
+                .Done => {}
+            }
+        }
+    }
+}
+
+priv fn step_row(s: Step, now: Step, l: Lang, mut v: ui.View<Msg>, look: Look) {
+    let done = s.number() < now.number()
+    let here = s == now
+    v.row("s${s.number()}", ui.Box { gap: 16.0, align: .Center, style: if here { look.step_here } else { look.step } }) { mut v =>
+        v.row("n", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: if done { look.mark_done } else if here { look.mark_here } else { look.mark } }) { mut v =>
+            v.text("t", if done { "✓" } else { "${s.number()}" }, if done || here { look.on_mark } else { look.small })
+        }
+        v.text("t", s.title(l), if here { look.line } else { look.small })
+    }
+}
+
+priv fn allow(l: Lang, mut v: ui.View<Msg>, look: Look) {
+    v.text("title", l.say("macOS needs your permission", "macOS necesita tu permiso"), look.big)
+    line(mut v, "1", l.say("1.  Open Privacy & Security > System & App Protection Override.", "1.  En Privacidad y seguridad, abre System & App Protection Override."), look.line)
+    line(mut v, "2", l.say("2.  Press + and choose Joy-Con Mouse.", "2.  Pulsa + y elige Joy-Con Mouse."), look.line)
+    line(mut v, "3", l.say("3.  Choose to override protections. Single apps are not enough.", "3.  Elige omitir las protecciones. Elegir apps sueltas no basta."), look.line)
+    line(mut v, "4", l.say("4.  Accept each warning and type your password.", "4.  Acepta cada aviso y escribe tu contraseña."), look.line)
+    line(mut v, "5", l.say("Before macOS 27.3: Device Control and Data Access, or Accessibility.", "Antes de macOS 27.3: Device Control and Data Access, o Accesibilidad."), look.small)
+    line(mut v, "6", l.say("It only reads the Joy-Con and moves the pointer. No network.", "Solo lee el Joy-Con y mueve la flecha. Sin internet."), look.small)
+    v.row("buttons", ui.Box { gap: 14.0 }) { mut v => press(mut v, "open", l.say("Open System Settings", "Abrir Ajustes del Sistema"), Msg.Settings, look) }
+    waiting(mut v, l.say("It goes on by itself when you finish.", "Sigue solo cuando termines."), look)
+}
+
+priv fn line(mut v: ui.View<Msg>, id: str, text: str, style: ui.StyleId) { v.text("l$id", text, style) }
+
+fn press(mut v: ui.View<Msg>, id: str, text: str, msg: Msg, look: Look) {
+    v.col("b$id", ui.Box { w: .Hug, style: look.button }) { mut v =>
+        v.on_click(msg)
+        v.text("t", text, look.line)
+    }
+}
+
+priv fn waiting(mut v: ui.View<Msg>, text: str, look: Look) {
+    v.row("wait", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: look.live }) { mut _v => }
+        v.text("t", text, look.small)
+    }
+}
+
+/// A right Joy-Con lying on its back, made of boxes, with the button to press lit.
+priv fn joycon(mut v: ui.View<Msg>, lit: Spot2, look: Look) {
+    v.row("joycon", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(13.0), h: .Fixed(196.0), align: .Center, justify: .Center, style: look.rail }) { mut v =>
+            v.col("sync", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: if lit == Spot2.Sync { look.lit } else { look.dark } }) { mut _v => }
+        }
+        v.col("side", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.row("zr", ui.Box { w: .Fixed(84.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: if lit == Spot2.Trigger { look.lit } else { look.dark } }) { mut v =>
+                v.text("t", "ZR", if lit == Spot2.Trigger { look.on_mark } else { look.tiny })
+            }
+            v.col("body", ui.Box { w: .Fixed(92.0), h: .Fixed(210.0), gap: 22.0, align: .Center, style: look.body }) { mut v =>
+                v.col("abxy", ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+                    cap(mut v, "x", look)
+                    v.row("ya", ui.Box { w: .Hug, gap: 19.0 }) { mut v =>
+                        cap(mut v, "y", look)
+                        cap(mut v, "a", look)
+                    }
+                    cap(mut v, "b", look)
+                }
+                v.col("stick", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: look.dark }) { mut v =>
+                    v.col("top", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: look.stick }) { mut _v => }
+                }
+            }
+        }
+    }
+}
+
+priv fn cap(mut v: ui.View<Msg>, id: str, look: Look) {
+    v.col(id, ui.Box { w: .Fixed(19.0), h: .Fixed(19.0), style: look.dark }) { mut _v => }
+}

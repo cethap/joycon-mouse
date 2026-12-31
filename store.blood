@@ -1,0 +1,93 @@
+/// What is remembered between runs: the owner's choices, and each gyroscope's last known error.
+namespace jcmouse
+
+pub const MOST_ACCELERATION: f64 = 6.0
+
+/// The file a person may edit. Anything missing keeps its usual value.
+@derive(Copy, Show, std.Json) pub struct Config {
+    /// 1 is normal; from 0.3 to 3. Plus and the stick change it too.
+    pub speed: f64 = 1.0
+    /// How much more a fast turn moves the pointer: 0 nothing, 3 normal, 6 a lot.
+    pub acceleration: f64 = 3.0
+    /// Share of the speed left while the precision button is held.
+    pub precision: f64 = 0.35
+    /// Scrolling pixels per second with the stick all the way.
+    pub scroll: f64 = 2600.0
+    pub scroll_inverted: bool = false
+    pub double_click: f64 = 0.5
+}
+
+@derive(Copy, Show, std.Json) pub struct Memory {
+    pub left: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub right: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn sane(v: f64, low: f64, high: f64, usual: f64) -> f64 {
+    if !std.f64.is_finite(v) { return usual }
+    std.f64.clamp(v, low, high)
+}
+
+/// Never trusts the file: a wrong number would leave the person without a mouse to fix it with.
+pub fn Config.settings(c: Config) -> Settings {
+    let usual = Config {}
+    let feel = Feel {}
+    Settings {
+        feel: Feel {
+            speed: sane(c.speed, SLOWEST, FASTEST, usual.speed),
+            wide: feel.fine + (feel.wide - feel.fine) * sane(c.acceleration, 0.0, MOST_ACCELERATION, usual.acceleration) / usual.acceleration,
+        },
+        precision: sane(c.precision, 0.05, 1.0, usual.precision),
+        wheel: sane(c.scroll, 200.0, 12000.0, usual.scroll),
+        wheel_inverted: c.scroll_inverted,
+        double_click: sane(c.double_click, 0.1, 2.0, usual.double_click),
+    }
+}
+
+/// A remembered error is only worth keeping if it could be one.
+pub fn Memory.of(m: Memory, side: Side) -> V3 {
+    let v = if side == Side.Left { m.left } else { m.right }
+    if std.f64.is_finite(v.norm()) && v.norm() < 6.0 { v } else { V3.zero() }
+}
+
+/// The settings with one of them changed, inside its limits; `.None` if there is none by that name.
+pub fn Config.with(c: Config, name: str, value: f64) -> Option<Config> {
+    if !std.f64.is_finite(value) { return .None }
+    let v = std.f64.round(value * 100.0) / 100.0
+    match name {
+        "speed" => .Some(Config { speed: std.f64.clamp(v, SLOWEST, FASTEST), ..c })
+        "acceleration" => .Some(Config { acceleration: std.f64.clamp(v, 0.0, MOST_ACCELERATION), ..c })
+        "scroll" => .Some(Config { scroll: std.f64.clamp(v, 200.0, 12000.0), ..c })
+        "precision" => .Some(Config { precision: std.f64.clamp(v, 0.05, 1.0), ..c })
+        _ => .None
+    }
+}
+
+/// The settings in a file that changed while the mouse was working. A file half written or wrong
+/// changes nothing: the mouse goes on as it was.
+pub fn changed_config(text: str) -> Option<Config> {
+    if text.is_empty() { return .None }
+    (try std.json.decode<Config>(text)).ok()
+}
+
+pub fn config_text(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(dir, "config.json")) ?? "" }
+
+pub fn read_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "config.json")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return Config {} }
+    try { std.json.decode<Config>(text)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("jcmouse: $path is not valid ($e); using the usual settings")
+            Config {}
+        }
+    }
+}
+
+pub fn read_memory(dir: str) -> Memory needs { std.sys.Fs } {
+    std.json.decode<Memory>(std.sys.Fs.read_text(std.path.join(dir, "memory.json")) ?? "") ?? Memory {}
+}
+
+/// Written whole or not at all, so a crash cannot leave half a file.
+pub fn save(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_atomic(std.path.join(dir, name), std.bytes.of_str("$text\n"))) is .Ok(_)
+}

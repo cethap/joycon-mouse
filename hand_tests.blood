@@ -1,0 +1,147 @@
+/// A pretend person working: looks at a button, moves there in a few corrections, stops, pulls
+/// the trigger with the jerk recorded from the owner's hand, and we see if the click hit.
+namespace jcmouse
+
+struct Person {
+    rig: Rig
+    /// Reports lost of every hundred.
+    losses: f64
+    /// What the eyes saw some reports ago: people see late.
+    seen: Vec<Point>
+}
+
+struct Score { hits: u64, tries: u64, seconds: f64, bits: f64, lifts: u64, bend: f64 }
+
+const EYES: u64 = 7 // about 100 ms
+/// Tremor of the owner's hand, degrees per second.
+const PULSE: f64 = 1.6
+
+fn Person.new(seed: u64) -> Person {
+    let r = Rig.new()
+    r.dice = seed * 7919 + 17
+    r.noise = 0.08
+    r.bias = V3 { x: 0.3, y: 0.25, z: -0.3 }
+    Person { rig: move r, losses: 0.0, seen: [] }
+}
+
+/// Fifteen milliseconds of a hand that wants to turn so, plus its tremor.
+fn Person.move_hand(mut p: Person, right: f64, up: f64, tremor: f64) {
+    let t = p.rig.now.to_f64() / 1.0e9
+    let x = tremor * (std.f64.sin(55.0 * t) + 0.5 * std.f64.sin(71.0 * t + 1.0) + 0.5 * p.rig.gauss())
+    let y = tremor * (std.f64.cos(51.0 * t) + 0.5 * std.f64.sin(67.0 * t + 2.0) + 0.5 * p.rig.gauss())
+    if p.rig.lose == 0 && (p.rig.random() + 1.0) * 50.0 < p.losses { p.rig.lose = 1 + (p.rig.random() + 1.0).to_u64() }
+    p.rig.step(right + x, up + y)
+    p.seen.push(p.rig.engine.position())
+    if p.seen.len() > 64 { p.seen.drop_front(32) }
+}
+
+/// The bell a practised movement follows; its area is 1.
+fn bell(t: f64) -> f64 { 30.0 * t * t * (1.0 - t) * (1.0 - t) }
+
+/// How many degrees a person who knows this mouse turns to go this many pixels in this time.
+fn degrees_for(feel: Feel, pixels: f64, seconds: f64) -> f64 {
+    let low: f64 = 0.0
+    let high: f64 = 120.0
+    for _ in 0u64..24 {
+        let mid = (low + high) / 2.0
+        let far: f64 = 0.0
+        for i in 0u64..20 {
+            let v = mid / seconds * bell((i.to_f64() + 0.5) / 20.0)
+            far += feel.gain(v) * v * seconds / 20.0
+        }
+        if far < pixels { low = mid } else { high = mid }
+    }
+    (low + high) / 2.0
+}
+
+/// Goes to `target` and clicks. Tells whether the click landed on it.
+fn Person.click(mut p: Person, target: Point, size: f64) -> bool {
+    let feel = p.rig.engine.set.feel
+    for _ in 0u64..14 {
+        let n = p.seen.len()
+        let eye = if n > EYES { p.seen[n - 1 - EYES] } else { p.rig.engine.position() }
+        let miss = target.sub(eye)
+        if miss.size() < size * 0.3 { break }
+        // Impulses last about 0.27 s whatever their size, and miss by about a third of their
+        // length plus a tenth of a degree: measured in 76 impulses of the owner's hand.
+        let steps: u64 = 16 + (miss.size() / 120.0).to_u64()
+        let turn = std.f64.max(0.05, degrees_for(feel, miss.size(), steps.to_f64() * 0.015) * std.f64.exp(0.26 * p.rig.gauss()) + 0.09 * p.rig.gauss())
+        let bend = 0.12 * p.rig.gauss()
+        let dir = miss.scale(1.0 / miss.size())
+        for i in 0u64..steps {
+            let v = turn / (steps.to_f64() * 0.015) * bell((i.to_f64() + 0.5) / steps.to_f64())
+            p.move_hand(v * (dir.x - bend * dir.y), -v * (dir.y + bend * dir.x), PULSE)
+        }
+        for _ in 0u64..=EYES + 2 { p.move_hand(0.0, 0.0, PULSE) }
+    }
+    // The pull: from half a degree to a degree and a half, mostly downwards, before the button closes.
+    let strength = 0.6 + 0.45 * std.f64.abs(p.rig.gauss())
+    let side = 0.5 * p.rig.gauss()
+    p.rig.acts.clear()
+    for v in [6.0f64, 14.0, 22.0, 24.0] { p.move_hand(side * v * strength, -v * strength, PULSE) }
+    p.rig.pad = Pad { trigger: true }
+    for v in [22.0f64, 12.0, 4.0, 0.0, 0.0] { p.move_hand(side * v * strength, -v * strength, PULSE) }
+    p.rig.pad = Pad.none()
+    for v in [-14.0f64, -20.0, -12.0, -4.0, 0.0, 0.0] { p.move_hand(side * v * strength, -v * strength, PULSE) }
+    let hit = false
+    for a in p.rig.acts {
+        if a is .Down { at, .. } {
+            let d = at.sub(target)
+            hit = std.f64.abs(d.x) <= size / 2.0 && std.f64.abs(d.y) <= size / 2.0
+        }
+        if a is .Move { held, .. } { if held is .Some(_) { hit = false } }
+    }
+    hit
+}
+
+/// Nobody works with the wrist bent past this.
+fn Person.is_uncomfortable(p: Person) -> bool { std.f64.abs(p.rig.pitch) > 40.0 || std.f64.abs(p.rig.yaw) > 45.0 }
+
+/// Holds the clutch and straightens the wrist, as one lifts a mouse at the end of the table.
+fn Person.lift(mut p: Person) {
+    p.rig.pad = Pad { bottom: true }
+    let up = -p.rig.pitch / 0.45
+    let right = -p.rig.yaw / 0.45
+    for _ in 0u64..30 { p.move_hand(right, up, PULSE) }
+    for _ in 0u64..12 { p.move_hand(0.0, 0.0, PULSE) }
+    p.rig.pad = Pad.none()
+    for _ in 0u64..10 { p.move_hand(0.0, 0.0, PULSE) }
+}
+
+fn work_day(size: f64, tries: u64, losses: f64, speed: f64) -> Score {
+    let p = Person.new(size.to_u64())
+    p.losses = losses
+    p.rig.engine.set.feel.speed = speed
+    for _ in 0u64..60 { p.move_hand(0.0, 0.0, PULSE) }
+    let s = Score { hits: 0, tries: tries, seconds: 0.0, bits: 0.0, lifts: 0, bend: 0.0 }
+    for _ in 0u64..tries {
+        let from = p.rig.engine.position()
+        let target = Point { x: 750.0 + 650.0 * p.rig.random(), y: 480.0 + 420.0 * p.rig.random() }
+        let far = target.sub(from).size()
+        if far < 60.0 { s.tries -= 1; continue }
+        if p.is_uncomfortable() { p.lift(); s.lifts += 1 }
+        s.bend += std.f64.hypot(p.rig.pitch, p.rig.yaw) / tries.to_f64()
+        let t0 = p.rig.now
+        if p.click(target, size) { s.hits += 1 }
+        s.seconds += (p.rig.now - t0).to_f64() / 1.0e9
+        s.bits += std.f64.log2(far / size + 1.0)
+    }
+    s
+}
+
+/// The floor is well under what is seen (97 to 100 %), and far over what is left without the
+/// steady click (0 to 12 %).
+test "a pretend person hits small buttons, also with bad Bluetooth and at any speed" {
+    let ok = true
+    let line = ""
+    for (size, losses, speed) in [(12.0f64, 0.0f64, 1.0f64), (16.0, 2.0, 1.0), (24.0, 2.0, 1.0), (40.0, 2.0, 1.0), (24.0, 10.0, 1.0), (24.0, 2.0, 0.5), (24.0, 2.0, 2.0), (24.0, 2.0, 3.0)] {
+        let s = work_day(size, 200, losses, speed)
+        let hit = s.hits.to_f64() / s.tries.to_f64()
+        line.push("${size.to_u64()} px, ${losses.to_u64()} % lost, speed $speed: hits ${(hit * 100.0).to_u64()} %, ${(s.seconds / s.tries.to_f64() * 1000.0).to_u64()} ms, ${(s.bits / s.seconds * 10.0).to_u64()} tenths of bit/s, lifts ${s.lifts}\n")
+        ok = ok && hit > 0.9
+        // At half speed the screen is wider than a comfortable turn, so lifting often is expected.
+        ok = ok && (speed < 1.0 || s.lifts < 12)
+    }
+    let _ = dbg(line)
+    assert ok
+}

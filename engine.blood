@@ -1,0 +1,552 @@
+/// The mouse itself, without a computer: readings and time go in, pointer actions come out.
+/// Everything that can go wrong with a held button is decided here, so it can be tested here.
+namespace jcmouse
+
+@derive(Copy, Eq, Show) pub enum Button { Left, Right, Middle, Back, Forward }
+
+pub const BUTTONS: [Button; 5] = [Button.Left, Button.Right, Button.Middle, Button.Back, Button.Forward]
+
+@derive(Copy, Eq, Show) pub enum Key { Return, MissionControl }
+
+@derive(Copy, Show) pub enum Act {
+    Move { at: Point, held: Option<Button> }
+    Down { button: Button, at: Point, clicks: u32 }
+    Up { button: Button, at: Point, clicks: u32 }
+    Wheel { up: i32, right: i32 }
+    Tap { key: Key }
+    Paused { on: bool }
+    /// The person chose another speed, worth keeping.
+    Speed { value: f64 }
+}
+
+@derive(Copy, Show) pub struct Settings {
+    pub feel: Feel = Feel {}
+    /// Share of the speed left while the precision button is held.
+    pub precision: f64 = 0.35
+    /// Pixels per second of the stick pushed all the way.
+    pub wheel: f64 = 2600.0
+    pub wheel_inverted: bool = false
+    /// The system's time between the clicks of a double click, in seconds.
+    pub double_click: f64 = 0.5
+}
+
+pub const SLOWEST: f64 = 0.3
+pub const FASTEST: f64 = 3.0
+
+const MS: u64 = 1_000_000
+
+/// Pulling the trigger turns the hand about one degree, and starts up to 90 ms before the button
+/// closes (measured with the owner's hand). The click lands on the last calm moment before that,
+/// looked for between these many readings back.
+const PULL_FROM: u64 = 3
+const PULL_TO: u64 = 26
+/// How much calmer, in degrees per second, a moment must be to be worth one reading more of age.
+const AGE_COST: f64 = 0.3
+/// If the calmest moment was faster than this, the hand was on its way and there is nothing to undo.
+const NOT_CALM: f64 = 45.0
+/// Nor is anything farther than this undone.
+const MOST_REWIND: f64 = 70.0
+/// Pixels a held click must insist on before it becomes a drag: many while the finger is still
+/// arriving, few once it has settled.
+const DRAG_EARLY: f64 = 45.0
+const DRAG: f64 = 14.0
+/// The right button opens menus and is almost never dragged, so it needs more insisting.
+const DRAG_RIGHT: f64 = 32.0
+/// Readings after the press where the first limit ends, and where the second is reached.
+const DRAG_SETTLES: u64 = 24
+const DRAG_SETTLED: u64 = 70
+/// Seconds for a held click to forget small movements, so a long press is not a drag.
+const DRAG_FORGET: f64 = 0.2
+/// Letting go of the trigger turns the hand back, always to the same side and for a tenth of a
+/// second: 0.36 degrees in the owner's 260 clicks, which pushed the pointer off small things. These
+/// readings are ignored, and by the second number the pointer is free again.
+const RECOIL: u64 = 20
+const RECOIL_END: u64 = 26
+/// The rebound turns at 5 to 12 degrees per second. Faster than this the hand is leaving.
+const RECOIL_BREAK: f64 = 28.0
+/// Two quick clicks this close count as a double click. The second still lands where it points:
+/// it may be the correction of a miss.
+const SAME_PLACE: f64 = 14.0
+/// Silence after which a held button is let go. Late reports are at most about 150 ms.
+const GONE: u64 = 700 * MS
+/// Silence after which the stick is taken as centred.
+const STICK_STALE: u64 = 120 * MS
+/// While another device moves the pointer, the Joy-Con waits this long.
+const YIELD: u64 = 350 * MS
+/// Each report brings 15 ms of movement. It is shown in two steps, one for each refresh of a
+/// 120 Hz screen: more steps would only be later.
+const SUBSTEP: u64 = 7_000_000
+const WHEEL_STEP: u64 = 8 * MS
+const STICK_REST: f64 = 0.16
+
+pub struct Hand {
+    pub aim: Aim
+    feed: Feed
+    pad: Pad
+    stick: Point
+    seen: u64
+    here: bool
+    /// Buttons are ignored until all are up: after the watchdog let go of them, and on arrival,
+    /// because people wake a controller by pressing any button and do not mean a click.
+    distrust: bool
+}
+
+pub fn Hand.new() -> Hand {
+    Hand {
+        aim: Aim.new(), feed: Feed.new(), pad: Pad.none(), stick: Point { x: 0.0, y: 0.0 },
+        seen: 0, here: false, distrust: false,
+    }
+}
+
+/// A click being held.
+@derive(Copy) struct Hold { button: Button, slack: Point, free: bool, age: u64 }
+
+/// How far a click of this age may wander and still be a click.
+priv fn Hold.limit(h: Hold) -> f64 {
+    let settled = if h.button == Button.Right { DRAG_RIGHT } else { DRAG }
+    let t = std.f64.clamp((h.age.to_f64() - DRAG_SETTLES.to_f64()) / (DRAG_SETTLED - DRAG_SETTLES).to_f64(), 0.0, 1.0)
+    DRAG_EARLY + (settled - DRAG_EARLY) * t
+}
+
+/// A place the pointer passed, and how fast the hand was turning there.
+@derive(Copy) struct Step { at: Point, speed: f64 }
+
+@derive(Copy) struct LastClick { button: Button, at: Point, when: u64, clicks: u32 }
+
+pub struct Engine {
+    pub set: Settings
+    screens: Vec<Rect>
+    hands: [Hand; 2]
+    active: Side
+    /// Where the pointer is going, and where the system was last told it is.
+    at: Point
+    shown: Point
+    /// Positions not shown yet, and when the next one is due.
+    path: Vec<Point>
+    path_due: u64
+    /// The last positions, oldest first, one per reading.
+    trail: Vec<Step>
+    /// The last positions told to the system, which answers late.
+    told: Vec<Point>
+    yield_until: u64
+    /// Which hands hold each button: bit 0 left, bit 1 right.
+    held: [u8; 5]
+    clicks: [u32; 5]
+    hold: Option<Hold>
+    last: Option<LastClick>
+    recoil: u64
+    pub paused: bool
+    menu_used: bool
+    wheel_due: u64
+    wheel_speed: Point
+    wheel_rest: Point
+    now: u64
+    samples: Vec<Sample>
+}
+
+pub fn Engine.new(set: Settings, move screens: Vec<Rect>, at: Point) -> Engine {
+    let p = on_screen(screens, at)
+    Engine {
+        set: set, screens: move screens, hands: [Hand.new(), Hand.new()], active: Side.Right,
+        at: p, shown: p, path: Vec.with_capacity<Point>(8), path_due: 0,
+        trail: Vec.with_capacity<Step>(64), told: Vec.with_capacity<Point>(32), yield_until: 0,
+        held: [0u8; 5], clicks: [0u32; 5], hold: .None, last: .None, recoil: RECOIL_END, paused: false,
+        menu_used: false, wheel_due: 0, wheel_speed: Point { x: 0.0, y: 0.0 }, wheel_rest: Point { x: 0.0, y: 0.0 },
+        now: 0, samples: Vec.with_capacity<Sample>(64),
+    }
+}
+
+priv fn index_of(s: Side) -> u64 { if s == Side.Left { 0 } else { 1 } }
+priv fn mask_of(s: Side) -> u8 { if s == Side.Left { 1 } else { 2 } }
+
+priv fn button_index(b: Button) -> u64 {
+    match b { .Left => 0, .Right => 1, .Middle => 2, .Back => 3, .Forward => 4 }
+}
+
+pub fn Engine.position(e: Engine) -> Point { e.at }
+pub fn Engine.bias(e: Engine, side: Side) -> V3 { e.hands[index_of(side)].aim.bias }
+/// How many times this controller has been calibrated since it appeared.
+pub fn Engine.lessons(e: Engine, side: Side) -> u64 { e.hands[index_of(side)].aim.lessons() }
+pub fn Engine.lost(e: Engine, side: Side) -> u64 { e.hands[index_of(side)].feed.lost }
+pub fn Engine.is_parked(e: Engine, side: Side) -> bool { e.hands[index_of(side)].aim.parked }
+pub fn Engine.is_held(e: Engine, b: Button) -> bool { e.held[button_index(b)] != 0 }
+pub fn Engine.any_held(e: Engine) -> bool {
+    for h in e.held { if h != 0 { return true } }
+    false
+}
+
+/// A controller appeared, with the error its gyroscope had last time.
+pub fn Engine.arrive(mut e: Engine, side: Side, bias: V3, now: u64) {
+    let h = Hand { aim: Aim.with_bias(bias), here: true, seen: now, distrust: true, ..Hand.new() }
+    h.feed.lost = e.lost(side)
+    e.hands[index_of(side)] = h
+    if !e.hands[index_of(e.active)].here { e.active = side }
+}
+
+/// A controller went away. Whatever it held is released at once.
+pub fn Engine.leave(mut e: Engine, side: Side, mut out: Vec<Act>) {
+    e.release_side(side, mut out)
+    let lost = e.lost(side)
+    e.hands[index_of(side)] = Hand.new()
+    e.hands[index_of(side)].feed.lost = lost
+    let other = if side == Side.Left { Side.Right } else { Side.Left }
+    if e.active == side && e.hands[index_of(other)].here { e.active = other }
+}
+
+pub fn Engine.set_screens(mut e: Engine, move screens: Vec<Rect>) {
+    if screens.is_empty() { return }
+    e.screens = move screens
+    e.at = on_screen(e.screens, e.at)
+}
+
+/// Tells the engine where the pointer really is. If something else moved it, the Joy-Con
+/// accepts that place and steps aside for a moment.
+pub fn Engine.sync(mut e: Engine, real: Point, now: u64) {
+    if !real.is_finite() { return }
+    if real.sub(e.shown).size() < 2.0 { return }
+    // The system is a little behind: a place we were at a moment ago is still ours.
+    for p in e.told { if real.sub(p).size() < 2.0 { return } }
+    e.at = on_screen(e.screens, real)
+    e.shown = e.at
+    e.path.clear()
+    e.told.clear()
+    e.trail.clear()
+    e.yield_until = now + YIELD
+}
+
+/// A full report from one hand.
+pub fn Engine.report(mut e: Engine, side: Side, cal: Calibration, r: Report, now: u64, mut out: Vec<Act>) {
+    e.now = now
+    let i = index_of(side)
+    if !e.hands[i].here { e.arrive(side, V3.zero(), now) }
+    e.hands[i].seen = now
+    // Zeros in both numbers mean that there is no reading, not a stick pushed to a corner.
+    let blank = r.stick_x == 0 && r.stick_y == 0
+    e.hands[i].stick = if blank { Point { x: 0.0, y: 0.0 } } else { Point { x: cal.stick_x.read(r.stick_x), y: cal.stick_y.read(r.stick_y) } }
+
+    let samples = std.mem.take(mut e.samples)
+    samples.clear()
+    e.hands[i].feed.take(side, cal, r, mut samples)
+    let feel = e.set.feel
+    let drives = side == e.active && !e.paused && now >= e.yield_until
+    let had = e.path.len()
+    for s in samples {
+        let d = e.hands[i].aim.step(s, feel)
+        if drives { e.travel(d, i) }
+    }
+    e.samples = move samples
+    if drives && e.path.len() > had { e.show_first(now, mut out) }
+    e.press(side, r.pad, mut out)
+}
+
+/// One reading's worth of movement.
+priv fn Engine.travel(mut e: Engine, d: Point, hand: u64) {
+    if !d.is_finite() { return }
+    let pad = e.hands[hand].pad
+    let k = if pad.bottom { 0.0 } else if pad.inner { e.set.precision } else { 1.0 }
+    let v = d.scale(k)
+    if e.recoil < RECOIL_END {
+        e.recoil += 1
+        if e.hands[hand].aim.tip_speed() > RECOIL_BREAK {
+            e.recoil = RECOIL_END
+        } else {
+            v = v.scale(std.f64.clamp((e.recoil.to_f64() - RECOIL.to_f64()) / (RECOIL_END - RECOIL).to_f64(), 0.0, 1.0))
+        }
+    }
+    if e.hold is .Some(h) {
+        if !h.free {
+            let slack = h.slack.scale(std.f64.exp(-SAMPLE / DRAG_FORGET)).add(v)
+            let size = slack.size()
+            let limit = h.limit() * e.reach()
+            if size <= limit {
+                e.hold = .Some(Hold { slack: slack, age: h.age + 1, ..h })
+                return
+            }
+            // It becomes a drag from here, without the pixels it took to be sure.
+            e.hold = .Some(Hold { free: true, ..h })
+            v = slack.scale((size - limit) / size)
+        }
+    }
+    e.at = on_screen(e.screens, e.at.add(v))
+    e.trail.push(Step { at: e.at, speed: e.hands[hand].aim.flow() })
+    if e.trail.len() > 48 { e.trail.drop_front(24) }
+    e.path.push(e.at)
+}
+
+/// Shows the first of the new positions now and leaves the rest for the next milliseconds.
+priv fn Engine.show_first(mut e: Engine, now: u64, mut out: Vec<Act>) {
+    // After a late report there are too many: only the last two matter, the place is the same.
+    if e.path.len() > 2 { e.path.drop_front(e.path.len() - 2) }
+    let p = e.path[0]
+    e.path.drop_front(1)
+    e.show(p, mut out)
+    e.path_due = now + SUBSTEP
+}
+
+priv fn Engine.show(mut e: Engine, p: Point, mut out: Vec<Act>) {
+    if p.x == e.shown.x && p.y == e.shown.y { return }
+    e.shown = p
+    e.remember(p)
+    out.push(Act.Move { at: p, held: e.dragging() })
+}
+
+priv fn Engine.remember(mut e: Engine, p: Point) {
+    e.told.push(p)
+    if e.told.len() > 24 { e.told.drop_front(12) }
+}
+
+priv fn Engine.dragging(e: Engine) -> Option<Button> {
+    for b in BUTTONS { if e.is_held(b) { return .Some(b) } }
+    .None
+}
+
+/// Puts the pointer somewhere right now, forgetting what was on its way.
+priv fn Engine.jump(mut e: Engine, p: Point, mut out: Vec<Act>) {
+    e.path.clear()
+    e.at = p
+    e.show(p, mut out)
+}
+
+/// The hand shakes in degrees, but the limits are in pixels: a faster pointer needs wider ones.
+priv fn Engine.reach(e: Engine) -> f64 { std.f64.max(1.0, e.set.feel.speed) }
+
+/// Where the hand pointed before the finger moved it.
+priv fn Engine.before_finger(e: Engine) -> Point {
+    let n = e.trail.len()
+    let best = e.at
+    let least = std.f64.INFINITY
+    let calm = std.f64.INFINITY
+    for back in PULL_FROM..=PULL_TO {
+        if back >= n { break }
+        let s = e.trail[n - 1 - back]
+        let cost = s.speed + AGE_COST * back.to_f64()
+        if cost < least {
+            least = cost
+            calm = s.speed
+            best = s.at
+        }
+    }
+    if calm > NOT_CALM || best.sub(e.at).size() > MOST_REWIND * e.reach() { e.at } else { best }
+}
+
+priv fn Engine.press(mut e: Engine, side: Side, pad: Pad, mut out: Vec<Act>) {
+    let i = index_of(side)
+    let was = e.hands[i].pad
+    if e.hands[i].distrust {
+        // The controller came back still holding: wait for a clean start.
+        if pad == Pad.none() { e.hands[i].distrust = false }
+        e.hands[i].pad = Pad.none()
+        return
+    }
+    if pad == was { return }
+    e.hands[i].pad = pad
+    e.hands[i].aim.unpark()
+
+    if pad.menu && !was.menu { e.menu_used = false }
+    if !pad.menu && was.menu {
+        if e.menu_used { out.push(Act.Speed { value: e.set.feel.speed }) } else { e.set_paused(!e.paused, mut out) }
+    }
+    // Pausing already let go of everything. Otherwise go on: another button may have changed
+    // in this very report, and missing its release would leave it pressed for good.
+    if e.paused { return }
+
+    let pressed = (pad.trigger && !was.trigger) || (pad.shoulder && !was.shoulder) || (pad.stick && !was.stick)
+        || (pad.inner && !was.inner) || (pad.bottom && !was.bottom)
+    if pressed && e.active != side && !e.any_held() {
+        e.active = side
+        e.trail.clear()
+    }
+    e.turn(Button.Left, side, was.trigger, pad.trigger, mut out)
+    e.turn(Button.Right, side, was.shoulder, pad.shoulder, mut out)
+    e.turn(Button.Middle, side, was.stick, pad.stick, mut out)
+    e.turn(Button.Back, side, was.rail_back, pad.rail_back, mut out)
+    e.turn(Button.Forward, side, was.rail_front, pad.rail_front, mut out)
+    if pad.outer && !was.outer { out.push(Act.Tap { key: Key.Return }) }
+    if pad.top && !was.top { out.push(Act.Tap { key: Key.MissionControl }) }
+}
+
+priv fn Engine.turn(mut e: Engine, b: Button, side: Side, was: bool, is_now: bool, mut out: Vec<Act>) {
+    if was == is_now { return }
+    let i = button_index(b)
+    let before = e.held[i]
+    if is_now {
+        e.held[i] = before | mask_of(side)
+        if before == 0 { e.click_down(b, mut out) }
+        return
+    }
+    e.held[i] = before & ~mask_of(side)
+    if before != 0 && e.held[i] == 0 { e.click_up(b, mut out) }
+}
+
+priv fn Engine.click_down(mut e: Engine, b: Button, mut out: Vec<Act>) {
+    let clicks: u32 = 1
+    if !e.any_other_held(b) {
+        let p = e.before_finger()
+        if e.last is .Some(l) {
+            if l.button == b && (e.now - l.when).to_f64() <= e.set.double_click * 1.0e9 && l.at.sub(p).size() <= SAME_PLACE {
+                clicks = l.clicks % 3 + 1
+            }
+        }
+        // The button counts as held already, so say where first, as a plain move.
+        let i = button_index(b)
+        let mine = e.held[i]
+        e.held[i] = 0
+        e.jump(p, mut out)
+        e.held[i] = mine
+        e.hold = .Some(Hold { button: b, slack: Point { x: 0.0, y: 0.0 }, free: false, age: 0 })
+        e.last = .Some(LastClick { button: b, at: p, when: e.now, clicks: clicks })
+    }
+    e.clicks[button_index(b)] = clicks
+    out.push(Act.Down { button: b, at: e.shown, clicks: clicks })
+}
+
+priv fn Engine.any_other_held(e: Engine, b: Button) -> bool {
+    for o in BUTTONS { if o != b && e.is_held(o) { return true } }
+    false
+}
+
+priv fn Engine.click_up(mut e: Engine, b: Button, mut out: Vec<Act>) {
+    let clicks = e.clicks[button_index(b)]
+    if e.hold is .Some(h) {
+        if h.button == b {
+            if h.free {
+                // Opening the finger shakes a drop just like closing it shakes a click.
+                let p = e.before_finger()
+                e.path.clear()
+                e.at = p
+                if p.x != e.shown.x || p.y != e.shown.y {
+                    e.shown = p
+                    e.remember(p)
+                    out.push(Act.Move { at: p, held: .Some(b) })
+                }
+                e.last = .None
+            }
+            e.hold = .None
+            e.recoil = 0
+            e.trail.clear()
+        }
+    }
+    out.push(Act.Up { button: b, at: e.shown, clicks: clicks })
+}
+
+/// Lets go of everything one hand holds.
+priv fn Engine.release_side(mut e: Engine, side: Side, mut out: Vec<Act>) {
+    for b in BUTTONS {
+        let i = button_index(b)
+        let before = e.held[i]
+        e.held[i] = before & ~mask_of(side)
+        if before != 0 && e.held[i] == 0 { e.click_up(b, mut out) }
+    }
+}
+
+/// Lets go of everything. Always safe to call.
+pub fn Engine.release_all(mut e: Engine, mut out: Vec<Act>) {
+    e.release_side(Side.Left, mut out)
+    e.release_side(Side.Right, mut out)
+}
+
+pub fn Engine.set_paused(mut e: Engine, on: bool, mut out: Vec<Act>) {
+    if on == e.paused { return }
+    e.release_all(mut out)
+    e.path.clear()
+    e.trail.clear()
+    e.at = e.shown
+    e.wheel_speed = Point { x: 0.0, y: 0.0 }
+    e.paused = on
+    out.push(Act.Paused { on: on })
+}
+
+/// When `tick` wants to be called next, if nothing arrives before.
+pub fn Engine.due(e: Engine) -> Option<u64> {
+    let best: Option<u64> = .None
+    if !e.path.is_empty() { best = .Some(e.path_due) }
+    if e.is_wheeling() { best = earlier(best, e.wheel_due) }
+    if e.any_held() {
+        for s in [Side.Left, Side.Right] {
+            if e.holds(s) { best = earlier(best, e.hands[index_of(s)].seen + GONE) }
+        }
+    }
+    best
+}
+
+priv fn earlier(a: Option<u64>, b: u64) -> Option<u64> {
+    match a { .Some(x) => .Some(std.num.min(x, b)), .None => .Some(b) }
+}
+
+priv fn Engine.holds(e: Engine, s: Side) -> bool {
+    for h in e.held { if (h & mask_of(s)) != 0 { return true } }
+    false
+}
+
+/// What only time brings: the rest of a movement, scrolling, and the watchdog.
+pub fn Engine.tick(mut e: Engine, now: u64, mut out: Vec<Act>) {
+    e.now = now
+    while !e.path.is_empty() && now >= e.path_due {
+        let p = e.path[0]
+        e.path.drop_front(1)
+        e.show(p, mut out)
+        e.path_due += SUBSTEP
+    }
+    for s in [Side.Left, Side.Right] {
+        let i = index_of(s)
+        if e.holds(s) && now >= e.hands[i].seen + GONE {
+            e.release_side(s, mut out)
+            e.hands[i].distrust = true
+        }
+    }
+    e.wheel(now, mut out)
+}
+
+/// The stick that is pushed the most, with its centre and its edge cut off.
+priv fn Engine.stick(e: Engine) -> Point {
+    let best = Point { x: 0.0, y: 0.0 }
+    for h in e.hands {
+        if !h.here || e.now >= h.seen + STICK_STALE { continue }
+        // Pressing the stick is a click; it always leans a little while pressed.
+        if h.pad.stick { continue }
+        if h.stick.size() > best.size() { best = h.stick }
+    }
+    let size = best.size()
+    if size <= STICK_REST { return Point { x: 0.0, y: 0.0 } }
+    let push = std.f64.min(1.0, (size - STICK_REST) / (0.92 - STICK_REST))
+    let v = best.scale(push / size)
+    // Mostly vertical is vertical: nobody scrolls a page with a ruler.
+    if std.f64.abs(v.x) < std.f64.abs(v.y) * 0.6 { return Point { x: 0.0, y: v.y } }
+    if std.f64.abs(v.y) < std.f64.abs(v.x) * 0.6 { return Point { x: v.x, y: 0.0 } }
+    v
+}
+
+priv fn Engine.is_wheeling(e: Engine) -> bool { !e.paused && (e.stick().size() > 0.0 || e.wheel_speed.size() > 20.0) }
+
+priv fn Engine.wheel(mut e: Engine, now: u64, mut out: Vec<Act>) {
+    if !e.is_wheeling() {
+        e.wheel_speed = Point { x: 0.0, y: 0.0 }
+        e.wheel_due = 0
+        return
+    }
+    if e.wheel_due == 0 { e.wheel_due = now }
+    if now < e.wheel_due { return }
+    // After a pause in the program, one step is enough: a page must not leap.
+    e.wheel_due = std.num.max(e.wheel_due + WHEEL_STEP, now)
+    let dt = WHEEL_STEP.to_f64() / 1.0e9
+    let push = e.stick()
+    if e.hands[0].pad.menu || e.hands[1].pad.menu {
+        if push.y != 0.0 {
+            e.menu_used = true
+            e.set.feel.speed = std.f64.clamp(e.set.feel.speed * std.f64.exp(0.9 * push.y * dt), SLOWEST, FASTEST)
+        }
+        return
+    }
+    let size = push.size()
+    // A soft start for reading line by line, and speed at the end of the stick.
+    let want = push.scale(e.set.wheel * std.f64.pow(size, 1.3))
+    // Starting is soft; stopping is almost at once, or the line being read slips away.
+    let lag = if size == 0.0 { 0.018 } else { 0.045 }
+    e.wheel_speed = e.wheel_speed.add(want.sub(e.wheel_speed).scale(1.0 - std.f64.exp(-dt / lag)))
+    let sign = if e.set.wheel_inverted { -1.0 } else { 1.0 }
+    let go = e.wheel_speed.scale(dt).add(e.wheel_rest)
+    let x = std.f64.trunc(go.x)
+    let y = std.f64.trunc(go.y)
+    e.wheel_rest = Point { x: go.x - x, y: go.y - y }
+    if x != 0.0 || y != 0.0 { out.push(Act.Wheel { up: (y * sign).to_i32(), right: (x * sign).to_i32() }) }
+}

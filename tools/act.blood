@@ -1,0 +1,71 @@
+/// Drives the real pointer with a pretend hand, to check macOS from end to end.
+/// Only for `tools/check-macos.sh`, which puts a window of its own under it.
+namespace jcmouse.act
+
+priv struct Actor { engine: jcmouse.Engine, pointer: jcmouse.Pointer, timer: u8, acts: Vec<jcmouse.Act> }
+
+priv fn Actor.step(mut a: Actor, right: f64, up: f64, pad: jcmouse.Pad, stick: f64) needs { jcmouse.Mac, std.sys.Clock } {
+    let r = jcmouse.Raw { ax: 0, ay: 0, az: -4096, gx: 0, gy: (up / 0.07).to_i32(), gz: (right / 0.07).to_i32() }
+    a.timer = ((a.timer.to_u64() + 3) % 256).to_u8()
+    a.engine.sync(jcmouse.where_now(), std.perf.now_ns())
+    a.engine.report(jcmouse.Side.Right, jcmouse.Calibration.default(), jcmouse.Report {
+        timer: a.timer, battery: 4, charging: false, pad: pad, stick_x: 2048,
+        stick_y: (2048.0 + stick * 1250.0).to_u32(), raw: [r, r, r], has_motion: true,
+    }, std.perf.now_ns(), mut a.acts)
+    for _ in 0u64..5 {
+        for x in a.acts { a.pointer.play(x) }
+        a.acts.clear()
+        std.sys.Clock.sleep(std.time.millis(3))
+        a.engine.tick(std.perf.now_ns(), mut a.acts)
+    }
+}
+
+priv fn Actor.steps(mut a: Actor, n: u64, right: f64, up: f64, pad: jcmouse.Pad, stick: f64) needs { jcmouse.Mac, std.sys.Clock } {
+    for _ in 0u64..n { a.step(right, up, pad, stick) }
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    provide { jcmouse.Mac } {
+        let args = std.os.args()
+        let at = jcmouse.Point { x: std.num.parse_f64(args[0]) ?? 300.0, y: std.num.parse_f64(args[1]) ?? 300.0 }
+        let home = jcmouse.where_now()
+        let p = jcmouse.Pointer.open()
+        p.play(jcmouse.Act.Move { at: at, held: .None })
+        std.sys.Clock.sleep(std.time.millis(100))
+        if args.len() == 3 {
+            // Dies with the button down, like a crash in the middle of a drag.
+            p.play(jcmouse.Act.Down { button: jcmouse.Button.Left, at: at, clicks: 1 })
+            return
+        }
+        let e = jcmouse.Engine.new(jcmouse.Settings {}, jcmouse.screens_now(), at)
+        let a = Actor { engine: move e, pointer: move p, timer: 0, acts: [] }
+        let none = jcmouse.Pad.none()
+        let left = jcmouse.Pad { trigger: true }
+        a.steps(10, 0.0, 0.0, none, 0.0)
+        // One click, then a pause, then a double click.
+        a.steps(5, 0.0, 0.0, left, 0.0)
+        a.steps(50, 0.0, 0.0, none, 0.0)
+        for _ in 0u64..2 {
+            a.steps(5, 0.0, 0.0, left, 0.0)
+            a.steps(6, 0.0, 0.0, none, 0.0)
+        }
+        a.steps(50, 0.0, 0.0, none, 0.0)
+        // A drag to the right.
+        a.steps(3, 0.0, 0.0, left, 0.0)
+        a.steps(25, 30.0, 0.0, left, 0.0)
+        a.steps(12, 0.0, 0.0, left, 0.0)
+        a.steps(10, 0.0, 0.0, none, 0.0)
+        for pad in [jcmouse.Pad { shoulder: true }, jcmouse.Pad { stick: true }, jcmouse.Pad { rail_back: true }, jcmouse.Pad { rail_front: true }] {
+            a.steps(5, 0.0, 0.0, pad, 0.0)
+            a.steps(8, 0.0, 0.0, none, 0.0)
+        }
+        a.steps(30, 0.0, 0.0, none, 1.0)
+        a.steps(20, 0.0, 0.0, none, 0.0)
+        // Somebody moves another mouse: the Joy-Con must accept it.
+        a.pointer.play(jcmouse.Act.Move { at: home, held: .None })
+        std.sys.Clock.sleep(std.time.millis(60))
+        a.steps(10, 40.0, 0.0, none, 0.0)
+        let end = jcmouse.where_now()
+        std.sys.Stdio.eprintln("yield ${end.sub(home).size() < 1.0}")
+    }
+}

@@ -1,0 +1,132 @@
+/// A pretend Joy-Con for the tests: a hand that turns, wrapped in the bytes a real one sends.
+namespace jcmouse
+
+struct Rig {
+    side: Side
+    engine: Engine
+    cal: Calibration
+    timer: u64
+    now: u64
+    /// Attitude of the pretend hand, degrees.
+    pitch: f64
+    yaw: f64
+    roll: f64
+    pad: Pad
+    stick: Point
+    bias: V3
+    noise: f64
+    dice: u64
+    acts: Vec<Act>
+    /// Bluetooth loses the reports while this is not 0.
+    lose: u64
+}
+
+const LAPTOP: Rect = Rect { x: 0.0, y: 0.0, w: 1496.0, h: 967.0 }
+
+fn Rig.new() -> Rig { Rig.on([LAPTOP]) }
+
+fn Rig.on(move screens: Vec<Rect>) -> Rig { Rig.held(0.0, move screens) }
+
+/// Held with the wrist rolled this many degrees from the start.
+fn Rig.held(roll: f64, move screens: Vec<Rect>) -> Rig {
+    let r = Rig {
+        side: Side.Right, engine: Engine.new(Settings {}, move screens, Point { x: 700.0, y: 480.0 }), cal: Calibration.default(),
+        timer: 0, now: 1_000_000_000, pitch: 0.0, yaw: 0.0, roll: roll, pad: Pad.none(), stick: Point { x: 0.0, y: 0.0 },
+        bias: V3.zero(), noise: 0.0, dice: 12345, acts: [], lose: 0,
+    }
+    r.engine.arrive(Side.Right, V3.zero(), r.now)
+    r.still(2)
+    r.acts.clear()
+    r
+}
+
+/// -1 to 1.
+@overflow(wrap)
+fn Rig.random(mut r: Rig) -> f64 {
+    r.dice = r.dice * 6364136223846793005 + 1442695040888963407
+    ((r.dice >> 33).to_f64() / 1073741824.0) - 1.0
+}
+
+fn Rig.gauss(mut r: Rig) -> f64 { (r.random() + r.random() + r.random()) }
+
+priv fn count(v: f64) -> i32 { std.f64.round(v).to_i32() }
+
+/// One reading of a hand turning right and up at these speeds, whatever its roll.
+fn Rig.raw(mut r: Rig, right: f64, up: f64) -> Raw {
+    let (sp, cp) = std.f64.sin_cos(r.pitch * RAD)
+    let (sr, cr) = std.f64.sin_cos(r.roll * RAD)
+    r.pitch += up * SAMPLE
+    r.yaw += right * SAMPLE
+    let s: f64 = if r.side == Side.Right { -1.0 } else { 1.0 }
+    // Tip to the right is a turn against "up"; the roll shares it between two axes.
+    let gy = -(right * sr + up * cr) + r.bias.y + r.noise * r.gauss()
+    let gz = -(right * cr) + up * sr + r.bias.z + r.noise * r.gauss()
+    // Turning level with the tip raised also turns the controller along its own length.
+    let gx = -right * sp / std.f64.max(cp, 0.2) + r.bias.x + r.noise * r.gauss()
+    Raw {
+        gx: count(gx / 0.07), gy: count(s * gy / 0.07), gz: count(s * gz / 0.07),
+        ax: count(sp * 4096.0), ay: count(s * cp * sr * 4096.0), az: count(s * cp * cr * 4096.0),
+    }
+}
+
+/// One report, 15 ms.
+fn Rig.step(mut r: Rig, right: f64, up: f64) {
+    let raw = [r.raw(right, up), r.raw(right, up), r.raw(right, up)]
+    r.timer = (r.timer + 3) % 256
+    // Time passes in slices, like the real loop that wakes when the engine asks.
+    let until = r.now + 15_000_000
+    while r.now < until {
+        r.now = std.num.min(until, r.engine.due() ?? until)
+        if r.now < until { r.engine.tick(r.now, mut r.acts) }
+        if (r.engine.due() ?? until) <= r.now { r.engine.tick(r.now, mut r.acts); r.now += 1000 }
+    }
+    if r.lose > 0 {
+        r.lose -= 1
+        return
+    }
+    let rep = Report {
+        timer: r.timer.to_u8(), battery: 4, charging: false, pad: r.pad,
+        stick_x: (2048.0 + r.stick.x * 1250.0).to_u32(), stick_y: (2048.0 + r.stick.y * 1250.0).to_u32(),
+        raw: raw, has_motion: true,
+    }
+    r.engine.report(r.side, r.cal, rep, r.now, mut r.acts)
+    r.engine.tick(r.now, mut r.acts)
+}
+
+fn Rig.turn(mut r: Rig, right: f64, up: f64, reports: u64) { for _ in 0u64..reports { r.step(right, up) } }
+/// Turns the way a hand does, with its tremor.
+fn Rig.shaky(mut r: Rig, right: f64, up: f64, reports: u64) {
+    for _ in 0u64..reports {
+        let t = r.now.to_f64() / 1.0e9
+        r.step(right + 5.0 * std.f64.sin(56.5 * t), up + 4.0 * std.f64.cos(50.0 * t))
+    }
+}
+fn Rig.still(mut r: Rig, reports: u64) { r.turn(0.0, 0.0, reports) }
+fn Rig.with(mut r: Rig, pad: Pad) { r.pad = pad; r.step(0.0, 0.0) }
+
+/// The actions in short words, without the moves.
+fn Rig.said(r: Rig) -> str {
+    let words: Vec<str> = []
+    for a in r.acts {
+        match a {
+            .Move { .. } | .Wheel { .. } => {}
+            .Down { button, clicks, .. } => words.push("down ${name(button)}$clicks")
+            .Up { button, clicks, .. } => words.push("up ${name(button)}$clicks")
+            .Tap { key } => words.push(if key == Key.Return { "return" } else { "control" })
+            .Paused { on } => words.push(if on { "pause" } else { "go" })
+            .Speed { .. } => words.push("speed")
+        }
+    }
+    std.text.join(words, ", ")
+}
+
+priv fn name(b: Button) -> str {
+    match b { .Left => "L", .Right => "R", .Middle => "M", .Back => "B", .Forward => "F" }
+}
+
+fn Rig.wheel(r: Rig) -> (i64, i64) {
+    let up: i64 = 0
+    let right: i64 = 0
+    for a in r.acts { if a is .Wheel { up: u, right: w } { up += u.to_i64(); right += w.to_i64() } }
+    (up, right)
+}

@@ -1,0 +1,64 @@
+/// Plays a recording back through the mouse, at its own pace and without touching the pointer:
+/// what a change does to real hands can be seen before anybody tries it.
+namespace jcmouse
+
+pub struct Tale {
+    pub reports: u64
+    pub lost: u64
+    pub clicks: u64
+    pub drags: u64
+    dragging: bool
+    pub travelled: f64
+    pub acts: Vec<(u64, Act)>
+}
+
+/// Each line: side, nanoseconds, hexadecimal report; or side, "cal", the controller's
+/// calibration. Lines that are neither are skipped.
+pub fn replay(text: str, set: Settings, move screens: Vec<Rect>) -> Tale {
+    let cals = [Calibration.default(), Calibration.default()]
+    let e = Engine.new(set, move screens, Point { x: 700.0, y: 480.0 })
+    let tale = Tale { reports: 0, lost: 0, clicks: 0, drags: 0, dragging: false, travelled: 0.0, acts: [] }
+    let out: Vec<Act> = []
+    let last = e.position()
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words.len() != 3 { continue }
+        let side = if words[0] == "L" { Side.Left } else { Side.Right }
+        if words[1] == "cal" {
+            if (try std.json.decode<Calibration>(words[2])) is .Ok(c) { cals[index_of(side)] = c }
+            continue
+        }
+        let now = std.num.parse_u64(words[1]) ?? 0
+        let bytes = std.enc.hex_decode_vec(words[2]) ?? []
+        let .Some(r) = Report.parse(side, bytes) else { continue }
+        while true {
+            let .Some(t) = e.due() else { break }
+            if t >= now { break }
+            e.tick(t, mut out)
+            tale.keep(t, mut out, mut last)
+            if (e.due() ?? std.u64.MAX) <= t { break }
+        }
+        tale.reports += 1
+        e.report(side, cals[index_of(side)], r, now, mut out)
+        e.tick(now, mut out)
+        tale.keep(now, mut out, mut last)
+    }
+    tale.lost = e.lost(Side.Left) + e.lost(Side.Right)
+    tale
+}
+
+priv fn Tale.keep(mut t: Tale, now: u64, mut out: Vec<Act>, mut last: Point) {
+    for a in out {
+        if a is .Move { at, .. } {
+            t.travelled += at.sub(last).size()
+            last = at
+        }
+        match a {
+            .Down { .. } => { t.clicks += 1; t.dragging = false }
+            .Move { held, .. } => if held is .Some(_) && !t.dragging { t.dragging = true; t.drags += 1 }
+            .Up { .. } | .Wheel { .. } | .Tap { .. } | .Paused { .. } | .Speed { .. } => {}
+        }
+        t.acts.push((now, a))
+    }
+    out.clear()
+}

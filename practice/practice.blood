@@ -1,0 +1,335 @@
+/// Twenty circles to click, from big to tiny: a number for how well a pointer works in a real
+/// hand. Try it with the Joy-Con and with the trackpad, and compare.
+namespace practice
+
+pub const FIELD_W: f64 = 1000.0
+pub const FIELD_H: f64 = 600.0
+const STRIP: f64 = 72.0
+pub const TARGETS: u64 = 20
+const SIZES: [f64; 5] = [64.0, 44.0, 30.0, 20.0, 14.0]
+
+@derive(Copy, Eq, Show) pub enum Tool { JoyCon, Trackpad }
+@derive(Copy, Eq) pub enum Msg { Start(Tool), Hit(u64), Miss, Tune { knob: Knob, up: bool }, Settings, Bluetooth, Look, Popped, Skip, Guide }
+/// What can be tuned here. `jcmouse set` knows the limits.
+@derive(Copy, Eq, Show) pub enum Knob { Speed, Acceleration, Scroll }
+pub const KNOBS: [Knob; 3] = [Knob.Speed, Knob.Acceleration, Knob.Scroll]
+
+/// The part of the settings file this window shows. The stick changes the speed too.
+@derive(Copy, Show, std.Json) pub struct Tuning { pub speed: f64 = 1.0, pub acceleration: f64 = 3.0, pub scroll: f64 = 2600.0 }
+
+pub fn Knob.name(k: Knob) -> str { match k { .Speed => "speed", .Acceleration => "acceleration", .Scroll => "scroll" } }
+pub fn Knob.title(k: Knob, l: Lang) -> str {
+    match k { .Speed => l.say("Speed", "Velocidad"), .Acceleration => l.say("Acceleration", "Aceleración"), .Scroll => l.say("Scroll", "Scroll") }
+}
+pub fn Knob.value(k: Knob, t: Tuning) -> f64 { match k { .Speed => t.speed, .Acceleration => t.acceleration, .Scroll => t.scroll } }
+
+/// One press: a tenth for speed, a quarter for acceleration, two hundred pixels for scrolling.
+pub fn Knob.next(k: Knob, t: Tuning, up: bool) -> f64 {
+    let step = match k { .Speed => 0.1, .Acceleration => 0.25, .Scroll => 200.0 }
+    let v = std.f64.round(k.value(t) / step) * step
+    if up { v + step } else { v - step }
+}
+
+priv fn Knob.show(k: Knob, t: Tuning) -> str {
+    let v = k.value(t)
+    if k == Knob.Scroll { return "${std.f64.round(v).to_u64()}" }
+    let n = std.f64.round(v * 100.0).to_u64()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}
+
+@derive(Copy, Show) pub struct Spot { pub x: f64, pub y: f64, pub size: f64 }
+
+/// Bits per second (ISO 9241-411), the usual measure for pointers: a mouse gives 4 to 5.
+@derive(Copy, Show) pub struct Mark { pub tool: Tool, pub bits: f64, pub ms: u64, pub misses: u64, pub tuning: Tuning }
+
+pub struct Game {
+    pub tool: Option<Tool> = .None
+    pub at: u64 = 0
+    pub misses: u64 = 0
+    pub since: u64 = 0
+    pub bits: f64 = 0.0
+    pub spent: u64 = 0
+    pub marks: Vec<Mark> = []
+    pub tuning: Tuning = Tuning {}
+    /// Whether there is a mouse to tune.
+    pub tunable: bool = false
+    /// macOS lets the mouse move the pointer.
+    pub allowed: bool = true
+    pub status: Status = Status {}
+    pub lang: Lang = Lang.English
+    /// The guide is on the screen.
+    pub guiding: bool = false
+    /// The first circle was clicked with the Joy-Con, or the person knows already.
+    pub tried: bool = false
+}
+
+/// The same places every time, so two tries can be compared: far apart, never near an edge.
+pub fn spot(i: u64) -> Spot {
+    let a = i.to_f64()
+    let size = SIZES[(i / 4) % 5]
+    Spot {
+        x: 60.0 + std.f64.fract(a * 0.6180339887 + 0.13) * (FIELD_W - 120.0 - size),
+        y: 40.0 + std.f64.fract(a * 0.7548776662 + 0.41) * (FIELD_H - 80.0 - size),
+        size: size,
+    }
+}
+
+priv fn centre(s: Spot) -> (f64, f64) { (s.x + s.size / 2.0, s.y + s.size / 2.0) }
+
+pub fn Game.play(mut g: Game, m: Msg, now: u64) {
+    match m {
+        .Start(tool) => {
+            g.tool = .Some(tool)
+            g.at = 0
+            g.misses = 0
+            g.bits = 0.0
+            g.spent = 0
+        }
+        .Miss => if g.tool is .Some(_) && g.at > 0 { g.misses += 1 }
+        .Hit(i) => {
+            let .Some(tool) = g.tool else { return }
+            if i != g.at { return }
+            // The first circle only starts the clock.
+            if g.at > 0 {
+                let (ax, ay) = centre(spot(g.at - 1))
+                let (bx, by) = centre(spot(g.at))
+                g.bits += std.f64.log2(std.f64.hypot(bx - ax, by - ay) / spot(g.at).size + 1.0)
+                g.spent += now - g.since
+            }
+            g.since = now
+            g.at += 1
+            if g.at < TARGETS { return }
+            let secs = std.f64.max(g.spent.to_f64() / 1.0e9, 0.001)
+            // A miss costs what it would have earned.
+            let good = (TARGETS - 1).to_f64() / (TARGETS - 1 + g.misses).to_f64()
+            g.marks.push(Mark { tool: tool, bits: g.bits / secs * good, ms: g.spent / 1_000_000 / (TARGETS - 1), misses: g.misses, tuning: g.tuning })
+            g.tool = .None
+        }
+        .Popped | .Skip => { g.tried = true; g.guiding = false }
+        .Guide => { g.tried = false; g.guiding = true }
+        .Tune { .. } | .Settings | .Bluetooth | .Look => {}
+    }
+}
+
+priv fn tenths(v: f64) -> str {
+    let n = std.f64.round(v * 10.0).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+priv fn tool_name(t: Tool) -> str { match t { .JoyCon => "Joy-Con", .Trackpad => "Trackpad" } }
+
+fn draw(g: Game, mut v: ui.View<Msg>) {
+    let look = Look.make(mut v)
+    let l = g.lang
+    v.col("page", ui.Box { h: .Fill, style: look.page }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(66.0), align: .Center, gap: 14.0, style: look.bar }) { mut v =>
+            if g.tool is .Some(t) {
+                v.text("what", tool_name(t), look.title)
+                v.space()
+                v.text("count", l.say("${g.at} of $TARGETS   ${g.misses} missed", "${g.at} de $TARGETS   ${g.misses} fallos"), look.small)
+            } else {
+                v.text("what", "Joy-Con Mouse", look.title)
+                v.space()
+                if g.tunable {
+                    if g.status.any_here() && !g.status.paused { v.col("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: look.live }) { mut _v => } }
+                    v.text("count", state_line(g), look.small)
+                }
+            }
+        }
+        if g.guiding { guide(g, mut v, look) } else if g.tool is .Some(_) { field(g, mut v, look) } else { menu(g, mut v, look) }
+        if g.tunable && !g.guiding { knobs(g, mut v, look) }
+    }
+}
+
+/// One line that says whether the mouse works, and if not, why.
+pub fn state_line(g: Game) -> str {
+    let l = g.lang
+    let s = g.status
+    if !g.allowed { return l.say("Waiting for permission", "Esperando el permiso") }
+    if !s.running { return l.say("The mouse is off", "El mouse está apagado") }
+    if s.paused { return l.say("Paused: press + to go on", "En pausa: presiona + para seguir") }
+    if !s.any_here() { return l.say("Asleep: press a button on the Joy-Con", "Dormido: presiona un botón del Joy-Con") }
+    let who = if s.left.here && s.right.here { l.say("Both Joy-Cons", "Los dos Joy-Con") } else if s.right.here { l.say("Right Joy-Con", "Joy-Con derecho") } else { l.say("Left Joy-Con", "Joy-Con izquierdo") }
+    let power = match s.battery() {
+        0 | 1 => l.say("charge it soon", "cárgalo pronto")
+        2 => l.say("battery low", "batería baja")
+        3 => l.say("battery medium", "batería media")
+        _ => l.say("battery full", "batería llena")
+    }
+    "$who · $power"
+}
+
+/// Always in sight, also in the middle of a try: a change is felt at the next movement.
+priv fn knobs(g: Game, mut v: ui.View<Msg>, look: Look) {
+    v.row("knobs", ui.Box { h: .Fixed(STRIP.to_f32()), align: .Center, gap: 40.0, pad: ui.Insets.xy(48.0, 12.0), style: look.bar }) { mut v =>
+        for k in KNOBS {
+            v.row("k${k.name()}", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                v.text("t", k.title(g.lang), look.small)
+                knob_button(mut v, "less", "\u{2212}", look.square, look.title, Msg.Tune { knob: k, up: false })
+                v.col("n", ui.Box { w: .Fixed(54.0), align: .Center }) { mut v => v.text("v", k.show(g.tuning), look.title) }
+                knob_button(mut v, "more", "+", look.square, look.title, Msg.Tune { knob: k, up: true })
+            }
+        }
+    }
+}
+
+priv fn knob_button(mut v: ui.View<Msg>, id: str, sign: str, style: ui.StyleId, look_sign: ui.StyleId, msg: Msg) {
+    v.row(id, ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), align: .Center, justify: .Center, style: style }) { mut v =>
+        v.on_click(msg)
+        v.text("s", sign, look_sign)
+    }
+}
+
+priv fn field(g: Game, mut v: ui.View<Msg>, look: Look) {
+    let s = spot(g.at)
+    v.col("field", ui.Box { h: .Fixed(FIELD_H.to_f32()), pad: ui.Insets { left: s.x.to_f32(), top: s.y.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(Msg.Miss)
+        let side: ui.Sizing = .Fixed(s.size.to_f32())
+        v.col("dot${g.at}", ui.Box { w: side, h: side, style: look.dot }) { mut v => v.on_click(Msg.Hit(g.at)) }
+    }
+}
+
+priv fn menu(g: Game, mut v: ui.View<Msg>, look: Look) {
+    let l = g.lang
+    v.row("menu", ui.Box { h: .Fill, gap: 40.0, pad: ui.Insets { left: 48.0, top: 40.0, right: 48.0, bottom: 40.0 } }) { mut v =>
+        v.col("tries", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
+            v.text("title", l.say("How good is your aim?", "¿Qué tal tu puntería?"), look.big)
+            v.row("go", ui.Box { gap: 14.0 }) { mut v =>
+                press(mut v, "joy", l.say("Try the Joy-Con", "Probar el Joy-Con"), Msg.Start(Tool.JoyCon), look)
+                press(mut v, "pad", l.say("Try the trackpad", "Probar el trackpad"), Msg.Start(Tool.Trackpad), look)
+            }
+            for t in [Tool.JoyCon, Tool.Trackpad] { marks(g, t, mut v, look) }
+            v.space()
+            v.col("help", ui.Box { gap: 7.0 }) { mut v =>
+                v.text("score", l.say("Click 20 circles. A good mouse gives 4 to 5 bits/s.", "Haz clic en 20 círculos. Un buen mouse da 4 a 5 bits/s."), look.small)
+                v.text("rest", l.say("Tired wrist? Let the arm hang and turn the wrist, or hold B.", "¿Muñeca cansada? Deja colgar el brazo y gírala, o mantén B."), look.small)
+            }
+        }
+        v.col("card", ui.Box { w: .Fixed(440.0), h: .Fill, gap: 14.0, style: look.card }) { mut v =>
+            v.text("title", l.say("Right Joy-Con. The left one is its mirror.", "Joy-Con derecho. El izquierdo es su espejo."), look.small)
+            for (button, english, spanish) in CONTROLS {
+                v.row("k$button", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                    v.col("name", ui.Box { w: .Fixed(104.0) }) { mut v => v.text("n", button, look.name) }
+                    v.text("d", l.say(english, spanish), look.line)
+                }
+            }
+            v.space()
+            if g.tunable {
+                v.col("again", ui.Box { w: .Hug, style: look.quiet_button }) { mut v =>
+                    v.on_click(Msg.Guide)
+                    v.text("t", l.say("Show the guide again", "Ver la guía otra vez"), look.small)
+                }
+            }
+        }
+    }
+}
+
+/// The last tries with one tool, the newest in large.
+priv fn marks(g: Game, t: Tool, mut v: ui.View<Msg>, look: Look) {
+    let l = g.lang
+    v.col("m${tool_name(t)}", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("tool", tool_name(t), look.small)
+        let shown = 0u64
+        let i = g.marks.len()
+        while i > 0 && shown < 3 {
+            i -= 1
+            let m = g.marks[i]
+            if m.tool != t { continue }
+            if shown == 0 { v.text("last", "${tenths(m.bits)} bits/s", look.huge) }
+            let missed = l.say("${m.misses} missed", "${m.misses} fallos")
+            let with = if t == Tool.JoyCon && g.tunable { "   ${Knob.Speed.show(m.tuning)} / ${Knob.Acceleration.show(m.tuning)}" } else { "" }
+            v.text("r$i", "${tenths(m.bits)} bits/s   ${m.ms} ms   $missed$with", look.line)
+            shown += 1
+        }
+        if shown == 0 { v.text("none", l.say("Not tried yet", "Sin probar todavía"), look.line) }
+    }
+}
+
+const CONTROLS: [(str, str, str); 10] = [
+    ("ZR", "Click. Hold it to drag", "Clic. Mantenlo para arrastrar"),
+    ("R", "Right click", "Clic derecho"),
+    ("Stick", "Scroll. Press: middle click", "Scroll. Presionar: clic central"),
+    ("B", "Hold to lift the mouse", "Mantener: levantar el mouse"),
+    ("Y", "Hold for slow and precise", "Mantener: lento y preciso"),
+    ("A", "Return", "Enter"),
+    ("X", "Mission Control", "Mission Control"),
+    ("SL / SR", "Back and forward", "Atrás y adelante"),
+    ("+", "Pause and go on", "Pausar y seguir"),
+    ("+ & stick", "Pointer speed", "Velocidad de la flecha"),
+]
+
+priv fn read_tuning(dir: str) -> Tuning needs { std.sys.Fs } {
+    std.json.decode<Tuning>(std.sys.Fs.read_text(std.path.join(dir, "config.json")) ?? "") ?? Tuning {}
+}
+
+priv fn is_allowed(mouse: str) -> bool needs { std.sys.Process } {
+    let answer: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: ["allowed"], ..std.sys.command(mouse.clone()) })
+    answer is .Some(_)
+}
+
+priv fn read_status(dir: str) -> Status needs { std.sys.Fs } {
+    std.json.decode<Status>(std.sys.Fs.read_text(std.path.join(dir, "status.json")) ?? "") ?? Status {}
+}
+
+priv fn open_page(page: str) needs { std.sys.Process } {
+    let _: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: [page.clone()], ..std.sys.command("/usr/bin/open") })
+}
+
+/// `JCMOUSE_LANG` wins, to see the other language without changing the Mac.
+priv fn language() -> Lang needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("JCMOUSE_LANG") is .Some(s) { return if s.starts_with("es") { Lang.Spanish } else { Lang.English } }
+    let list: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { args: ["read", "-g", "AppleLanguages"], ..std.sys.command("/usr/bin/defaults") })
+    if list is .Some(o) { Lang.of_list(o.stdout) } else { Lang.English }
+}
+
+@derive(Copy, Eq) enum Win { Main }
+
+/// Started by `jcmouse practice` or by the application, which say where the mouse is and where its
+/// settings are. Alone, it only measures.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let a = std.os.args()
+    let tunable = a.len() == 2
+    let g = Game { tunable: tunable, lang: language() }
+    if tunable {
+        g.tuning = read_tuning(a[1])
+        g.status = read_status(a[1])
+        g.allowed = is_allowed(a[0])
+        // Somebody whose Joy-Con is awake and calibrated needs no guide.
+        g.guiding = !g.allowed || !g.status.any_ready()
+    }
+    let tall = FIELD_H + 66.0 + (if tunable { STRIP } else { 0.0 })
+    let polls: u64 = 0
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(mut g,
+            { _g, mut sh =>
+                sh.window(Win.Main, "Joy-Con Mouse", FIELD_W.to_f32(), tall.to_f32())
+                if tunable { sh.every("look", std.time.millis(500), Msg.Look) }
+            },
+            { _w, g, mut v => draw(g, mut v) },
+            { mut g, move msg, mut _cmds =>
+                if tunable {
+                    match msg {
+                        .Look => {
+                            g.status = read_status(a[1])
+                            polls += 1
+                            // Asking for the permission starts a program: not twice a second for ever.
+                            if !g.allowed && polls % 3 == 0 { g.allowed = is_allowed(a[0]) }
+                        }
+                        .Tune { knob, up } => {
+                            let set = std.sys.Command { args: ["set", knob.name(), "${knob.next(read_tuning(a[1]), up)}"], ..std.sys.command(a[0].clone()) }
+                            // If it cannot be changed, the number on the screen simply stays.
+                            let _: Option<std.sys.Output> = try std.sys.Process.run(set)
+                        }
+                        .Settings => open_page("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                        .Bluetooth => open_page("x-apple.systempreferences:com.apple.BluetoothSettings")
+                        .Start(_) | .Hit(_) | .Miss | .Popped | .Skip | .Guide => {}
+                    }
+                    g.tuning = read_tuning(a[1])
+                }
+                g.play(msg, std.perf.now_ns())
+            }) {}
+    }
+    0
+}

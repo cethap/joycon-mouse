@@ -1,0 +1,55 @@
+/// The colours and shapes of the window, made once for each drawing.
+namespace practice
+
+@derive(Copy) pub struct Look {
+    pub page: ui.StyleId, pub bar: ui.StyleId, pub card: ui.StyleId
+    pub title: ui.StyleId, pub big: ui.StyleId, pub huge: ui.StyleId, pub line: ui.StyleId, pub small: ui.StyleId, pub tiny: ui.StyleId, pub name: ui.StyleId, pub on_mark: ui.StyleId
+    pub button: ui.StyleId, pub quiet_button: ui.StyleId, pub square: ui.StyleId, pub dot: ui.StyleId
+    pub step: ui.StyleId, pub step_here: ui.StyleId, pub mark: ui.StyleId, pub mark_here: ui.StyleId, pub mark_done: ui.StyleId, pub live: ui.StyleId
+    pub body: ui.StyleId, pub rail: ui.StyleId, pub dark: ui.StyleId, pub stick: ui.StyleId, pub lit: ui.StyleId
+}
+
+priv fn ink() -> ui.Color { ui.Color.srgb(245, 241, 252, 1.0) }
+priv fn soft() -> ui.Color { ui.Color.srgb(170, 160, 196, 1.0) }
+priv fn night() -> ui.Color { ui.Color.srgb(20, 15, 32, 1.0) }
+priv fn panel() -> ui.Color { ui.Color.srgb(31, 24, 50, 1.0) }
+priv fn raised() -> ui.Color { ui.Color.srgb(74, 52, 132, 1.0) }
+priv fn amber() -> ui.Color { ui.Color.srgb(255, 184, 77, 1.0) }
+/// The red of a neon Joy-Con.
+priv fn neon() -> ui.Color { ui.Color.srgb(255, 86, 74, 1.0) }
+priv fn green() -> ui.Color { ui.Color.srgb(108, 222, 148, 1.0) }
+
+priv fn words(size: f32, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(color) } }
+
+priv fn round(color: ui.Color) -> ui.Style { ui.Style { bg: .Some(color), corners: .Circle } }
+
+pub fn Look.make(mut v: ui.View<Msg>) -> Look {
+    let button = ui.Style {
+        pad: ui.Insets.xy(26.0, 16.0), corners: .Squircle, radius: 14.0, bg: .Some(raised()), hover_bg: .Some(ui.Color.srgb(98, 72, 166, 1.0)),
+        ..words(17.0, ink())
+    }
+    let step = ui.Style { pad: ui.Insets.xy(16.0, 13.0), corners: .Squircle, radius: 14.0 }
+    let mark = ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(48, 39, 74, 1.0)), ..words(16.0, soft()) }
+    Look {
+        page: v.style(ui.Style { bg: .Some(night()), color: .Some(ink()) })
+        bar: v.style(ui.Style { pad: ui.Insets { left: 92.0, top: 16.0, right: 28.0, bottom: 16.0 }, bg: .Some(panel()) })
+        card: v.style(ui.Style { pad: ui.Insets.xy(34.0, 30.0), radius: 20.0, corners: .Squircle, bg: .Some(panel()) })
+        title: v.style(words(21.0, ink())), big: v.style(words(27.0, amber())), huge: v.style(words(40.0, amber()))
+        line: v.style(words(17.0, ink())), small: v.style(words(15.0, soft())), tiny: v.style(words(12.0, ink())), name: v.style(words(17.0, amber())), on_mark: v.style(words(17.0, night()))
+        button: v.style(button)
+        quiet_button: v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), corners: .Squircle, radius: 12.0, hover_bg: .Some(panel()), ..words(15.0, soft()) })
+        square: v.style(ui.Style { pad: ui.Insets.zero(), radius: 12.0, font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), ..button })
+        dot: v.style(ui.Style { hover_bg: .Some(ui.Color.srgb(255, 214, 150, 1.0)), ..round(amber()) })
+        step: v.style(step), step_here: v.style(ui.Style { bg: .Some(ui.Color.srgb(44, 34, 72, 1.0)), ..step })
+        mark: v.style(mark), mark_here: v.style(ui.Style { bg: .Some(amber()), color: .Some(night()), ..mark }), mark_done: v.style(ui.Style { bg: .Some(green()), color: .Some(night()), ..mark })
+        live: v.style(round(green()))
+        body: v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 }, bg: .Some(neon()), corners: .Rounded,
+            radii: .Some(ui.CornerRadii { tl: 10.0, tr: 46.0, br: 46.0, bl: 10.0 }),
+        })
+        rail: v.style(ui.Style { bg: .Some(ui.Color.srgb(92, 84, 112, 1.0)), radius: 5.0 })
+        dark: v.style(ui.Style { bg: .Some(ui.Color.srgb(43, 36, 60, 1.0)), corners: .Capsule })
+        stick: v.style(round(ui.Color.srgb(88, 78, 112, 1.0)))
+        lit: v.style(ui.Style { bg: .Some(amber()), corners: .Capsule, border_w: 3.0, border: .Some(ink()) })
+    }
+}

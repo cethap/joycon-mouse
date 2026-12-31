@@ -1,0 +1,295 @@
+/// The Joy-Con over Bluetooth HID: bytes in, calibrated readings out. No I/O here.
+///
+/// Every report starts with its report id, as macOS delivers it. Both controllers are turned
+/// into one frame: x is the tip, z is up when the buttons face the ceiling.
+namespace jcmouse
+
+pub const VENDOR: i64 = 0x057e
+pub const LEFT: i64 = 0x2006
+pub const RIGHT: i64 = 0x2007
+
+/// Bytes of a full input report, its id included.
+pub const REPORT_BYTES: u64 = 49
+/// Seconds between two readings of the motion sensor. A report carries three.
+pub const SAMPLE: f64 = 0.005
+
+@derive(Copy, Eq, Show) pub enum Side { Left, Right }
+
+pub fn Side.of_product(product: i64) -> Option<Side> {
+    if product == LEFT { return .Some(Side.Left) }
+    if product == RIGHT { return .Some(Side.Right) }
+    .None
+}
+
+@derive(Copy, Show, std.Json) pub struct V3 { pub x: f64, pub y: f64, pub z: f64 }
+
+pub fn V3.zero() -> V3 { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn V3.scale(a: V3, k: f64) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+pub fn V3.norm(a: V3) -> f64 { std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) }
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// One reading: turn rate in degrees per second and acceleration in g.
+@derive(Copy, Show) pub struct Sample { pub gyro: V3, pub accel: V3 }
+
+/// What the thumbs and fingers are doing. The left Joy-Con is named as the mirror of the right
+/// one, so the rest of the program does not care which hand holds it.
+@derive(Copy, Eq, Show) pub struct Pad {
+    pub trigger: bool = false // ZR, ZL
+    pub shoulder: bool = false // R, L
+    pub stick: bool = false // stick pressed
+    pub outer: bool = false // A, left arrow
+    pub inner: bool = false // Y, right arrow
+    pub top: bool = false // X, up
+    pub bottom: bool = false // B, down
+    pub menu: bool = false // plus, minus
+    pub rail_front: bool = false // SR on the right, SL on the left
+    pub rail_back: bool = false // SL on the right, SR on the left
+}
+
+pub fn Pad.none() -> Pad { Pad {} }
+
+@derive(Copy, Show) pub struct Report {
+    pub timer: u8
+    /// 0 empty, 1 critical, 2 low, 3 medium, 4 full.
+    pub battery: u8
+    pub charging: bool
+    pub pad: Pad
+    /// Raw 12-bit stick position.
+    pub stick_x: u32
+    pub stick_y: u32
+    /// The three raw readings, or none when the sensor is off.
+    pub raw: [Raw; 3]
+    pub has_motion: bool
+}
+
+@derive(Copy, Show) pub struct Raw {
+    pub ax: i32, pub ay: i32, pub az: i32
+    pub gx: i32, pub gy: i32, pub gz: i32
+}
+
+pub fn Raw.zero() -> Raw { Raw { ax: 0, ay: 0, az: 0, gx: 0, gy: 0, gz: 0 } }
+
+/// The sensor sometimes sends zeros, which would mean free fall without turning.
+pub fn Raw.is_empty(r: Raw) -> bool {
+    r.ax == 0 && r.ay == 0 && r.az == 0 && r.gx == 0 && r.gy == 0 && r.gz == 0
+}
+
+/// Little-endian signed 16 bits.
+pub fn i16_at(b: [u8], at: u64) -> i32 {
+    let v = b[at].to_i32() + b[at + 1].to_i32() * 256
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn bit(b: u8, mask: u8) -> bool { (b & mask) != 0 }
+
+priv fn read_pad(side: Side, b: [u8]) -> Pad {
+    let shared = b[4]
+    match side {
+        .Right => {
+            let r = b[3]
+            Pad {
+                trigger: bit(r, 0x80), shoulder: bit(r, 0x40), stick: bit(shared, 0x04),
+                outer: bit(r, 0x08), inner: bit(r, 0x01), top: bit(r, 0x02), bottom: bit(r, 0x04),
+                menu: bit(shared, 0x02), rail_front: bit(r, 0x10), rail_back: bit(r, 0x20),
+            }
+        }
+        .Left => {
+            let l = b[5]
+            Pad {
+                trigger: bit(l, 0x80), shoulder: bit(l, 0x40), stick: bit(shared, 0x08),
+                outer: bit(l, 0x08), inner: bit(l, 0x04), top: bit(l, 0x02), bottom: bit(l, 0x01),
+                menu: bit(shared, 0x01), rail_front: bit(l, 0x20), rail_back: bit(l, 0x10),
+            }
+        }
+    }
+}
+
+priv fn raw_at(b: [u8], at: u64) -> Raw {
+    Raw {
+        ax: i16_at(b, at), ay: i16_at(b, at + 2), az: i16_at(b, at + 4),
+        gx: i16_at(b, at + 6), gy: i16_at(b, at + 8), gz: i16_at(b, at + 10),
+    }
+}
+
+/// Reads a full report (id 0x30). Anything else, or a short one, is not a report.
+pub fn Report.parse(side: Side, b: [u8]) -> Option<Report> {
+    if b.len() < REPORT_BYTES || b[0] != 0x30 { return .None }
+    let s: u64 = if side == Side.Left { 6 } else { 9 }
+    let raw = [raw_at(b, 13), raw_at(b, 25), raw_at(b, 37)]
+    .Some(Report {
+        timer: b[1],
+        battery: (b[2] >> 5),
+        charging: bit(b[2], 0x10),
+        pad: read_pad(side, b),
+        stick_x: b[s].to_u32() | ((b[s + 1] & 0x0f).to_u32() << 8),
+        stick_y: (b[s + 1] >> 4).to_u32() | (b[s + 2].to_u32() << 4),
+        raw: raw,
+        has_motion: !(raw[0].is_empty() && raw[1].is_empty() && raw[2].is_empty()),
+    })
+}
+
+/// The controller's own measurements, stored in its memory at the factory.
+@derive(Copy, Show, std.Json) pub struct Calibration {
+    pub accel_zero: V3
+    pub accel_scale: V3 // g per count
+    pub gyro_zero: V3
+    pub gyro_scale: V3 // degrees per second per count
+    pub stick_x: Axis
+    pub stick_y: Axis
+}
+
+@derive(Copy, Show, std.Json) pub struct Axis { pub low: f64, pub mid: f64, pub high: f64 }
+
+pub fn Calibration.default() -> Calibration {
+    let stick = Axis { low: 800.0, mid: 2048.0, high: 3300.0 }
+    Calibration {
+        accel_zero: V3.zero(),
+        accel_scale: V3 { x: 1.0 / 4096.0, y: 1.0 / 4096.0, z: 1.0 / 4096.0 },
+        gyro_zero: V3.zero(),
+        gyro_scale: V3 { x: 0.07, y: 0.07, z: 0.07 },
+        stick_x: stick,
+        stick_y: stick,
+    }
+}
+
+priv fn v3_at(b: [u8], at: u64) -> V3 {
+    V3 { x: i16_at(b, at).to_f64(), y: i16_at(b, at + 2).to_f64(), z: i16_at(b, at + 4).to_f64() }
+}
+
+/// `full / (gain - zero)`, or `.None` when the memory holds something that cannot be a scale.
+priv fn scale_of(gain: f64, zero: f64, full: f64, usual: f64) -> Option<f64> {
+    let span = gain - zero
+    if span <= 0.0 { return .None }
+    let k = full / span
+    if k < usual * 0.8 || k > usual * 1.25 { return .None }
+    .Some(k)
+}
+
+/// Takes the 24 bytes of motion calibration. Leaves the old values if any number is absurd:
+/// a wrong scale would make the pointer crooked for good.
+pub fn Calibration.with_motion(c: Calibration, b: [u8]) -> Calibration {
+    if b.len() < 24 { return c }
+    let accel_zero = v3_at(b, 0)
+    let accel_gain = v3_at(b, 6)
+    let gyro_zero = v3_at(b, 12)
+    let gyro_gain = v3_at(b, 18)
+    if accel_zero.norm() > 6000.0 || gyro_zero.norm() > 1500.0 { return c }
+    let a = 1.0 / 4096.0
+    let g = 936.0 / 13371.0
+    let .Some(ax) = scale_of(accel_gain.x, accel_zero.x, 4.0, a) else { return c }
+    let .Some(ay) = scale_of(accel_gain.y, accel_zero.y, 4.0, a) else { return c }
+    let .Some(az) = scale_of(accel_gain.z, accel_zero.z, 4.0, a) else { return c }
+    let .Some(gx) = scale_of(gyro_gain.x, gyro_zero.x, 936.0, g) else { return c }
+    let .Some(gy) = scale_of(gyro_gain.y, gyro_zero.y, 936.0, g) else { return c }
+    let .Some(gz) = scale_of(gyro_gain.z, gyro_zero.z, 936.0, g) else { return c }
+    Calibration {
+        accel_zero: accel_zero, accel_scale: V3 { x: ax, y: ay, z: az },
+        gyro_zero: gyro_zero, gyro_scale: V3 { x: gx, y: gy, z: gz }, ..c
+    }
+}
+
+/// Takes the 9 bytes of stick calibration. The two controllers store them in another order.
+pub fn Calibration.with_stick(c: Calibration, side: Side, b: [u8]) -> Calibration {
+    if b.len() < 9 { return c }
+    let n: Vec<f64> = []
+    for i in 0u64..3 {
+        let o = i * 3
+        n.push((b[o].to_u32() | ((b[o + 1] & 0x0f).to_u32() << 8)).to_f64())
+        n.push(((b[o + 1] >> 4).to_u32() | (b[o + 2].to_u32() << 4)).to_f64())
+    }
+    let (mx, my, above_x, above_y, below_x, below_y) = match side {
+        .Left => (n[2], n[3], n[0], n[1], n[4], n[5])
+        .Right => (n[0], n[1], n[4], n[5], n[2], n[3])
+    }
+    let x = Axis { low: mx - below_x, mid: mx, high: mx + above_x }
+    let y = Axis { low: my - below_y, mid: my, high: my + above_y }
+    if !x.is_sane() || !y.is_sane() { return c }
+    Calibration { stick_x: x, stick_y: y, ..c }
+}
+
+priv fn Axis.is_sane(a: Axis) -> bool {
+    a.mid > 1000.0 && a.mid < 3100.0 && a.high - a.mid > 500.0 && a.mid - a.low > 500.0
+        && a.high < 4200.0 && a.low > -100.0
+}
+
+/// -1 to 1.
+pub fn Axis.read(a: Axis, raw: u32) -> f64 {
+    let v = raw.to_f64() - a.mid
+    let span = if v >= 0.0 { a.high - a.mid } else { a.mid - a.low }
+    std.f64.clamp(v / span, -1.0, 1.0)
+}
+
+/// Both sensors in the same frame. The right one is mounted upside down.
+pub fn Calibration.sample(c: Calibration, side: Side, r: Raw) -> Sample {
+    let s = if side == Side.Right { -1.0 } else { 1.0 }
+    Sample {
+        gyro: V3 {
+            x: (r.gx.to_f64() - c.gyro_zero.x) * c.gyro_scale.x,
+            y: s * (r.gy.to_f64() - c.gyro_zero.y) * c.gyro_scale.y,
+            z: s * (r.gz.to_f64() - c.gyro_zero.z) * c.gyro_scale.z,
+        },
+        accel: V3 {
+            x: (r.ax.to_f64() - c.accel_zero.x) * c.accel_scale.x,
+            y: s * (r.ay.to_f64() - c.accel_zero.y) * c.accel_scale.y,
+            z: s * (r.az.to_f64() - c.accel_zero.z) * c.accel_scale.z,
+        },
+    }
+}
+
+/// Things the controller can be asked to do.
+@derive(Copy, Eq, Show) pub enum Ask {
+    Motion { on: bool }
+    FullReports
+    Lights { mask: u8 }
+    Memory { at: u32, len: u8 }
+}
+
+pub fn Ask.id(a: Ask) -> u8 {
+    match a {
+        .Motion { .. } => 0x40
+        .FullReports => 0x03
+        .Lights { .. } => 0x30
+        .Memory { .. } => 0x10
+    }
+}
+
+/// The 49 bytes of an order, silent motor included.
+pub fn Ask.bytes(a: Ask, counter: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x01, counter & 0x0f, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, a.id()]
+    match a {
+        .Motion { on } => out.push(if on { 1 } else { 0 })
+        .FullReports => out.push(0x30)
+        .Lights { mask } => out.push(mask)
+        .Memory { at, len } => {
+            out.push((at & 0xff).to_u8())
+            out.push(((at >> 8) & 0xff).to_u8())
+            out.push(((at >> 16) & 0xff).to_u8())
+            out.push(((at >> 24) & 0xff).to_u8())
+            out.push(len)
+        }
+    }
+    while out.len() < REPORT_BYTES { out.push(0) }
+    out
+}
+
+/// Whether `b` (id 0x21) says this very order was done.
+pub fn Ask.answered_by(a: Ask, b: [u8]) -> bool {
+    if b.len() < REPORT_BYTES || b[0] != 0x21 || !bit(b[13], 0x80) || b[14] != a.id() { return false }
+    match a {
+        .Memory { at, len } => {
+            let got = b[15].to_u32() | (b[16].to_u32() << 8) | (b[17].to_u32() << 16) | (b[18].to_u32() << 24)
+            got == at && b[19] == len
+        }
+        .Motion { .. } | .FullReports | .Lights { .. } => true
+    }
+}
+
+/// The bytes a memory answer brings.
+pub fn memory_of(b: [u8]) -> Vec<u8> {
+    let n = std.num.min(b[19].to_u64(), 29u64)
+    b[20..20 + n].to_vec()
+}

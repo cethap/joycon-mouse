@@ -1,0 +1,145 @@
+/// Keeps one controller awake and talking: asks for its calibration, turns the sensor on, and
+/// asks again whenever it goes quiet. It never waits: the caller says what time it is.
+namespace jcmouse
+
+pub const FACTORY_MOTION: u32 = 0x6020
+pub const USER_MOTION: u32 = 0x8026
+pub const LIGHT_ON: u8 = 0x01
+pub const LIGHT_PAUSED: u8 = 0x10
+
+/// Nanoseconds to wait for an answer before asking again.
+const PATIENCE: u64 = 250_000_000
+/// After this many tries the calibration is given up and the usual one is used.
+const TRIES: u64 = 6
+/// Silence that means full reports stopped, and must be asked for again.
+const SILENCE: u64 = 1_000_000_000
+
+pub struct Link {
+    pub side: Side
+    pub cal: Calibration
+    todo: Vec<Ask>
+    /// When the first order of `todo` was last sent; 0 if it has not been.
+    sent: u64
+    tries: u64
+    counter: u8
+    heard: u64
+    still_off: u64
+}
+
+pub fn Link.new(side: Side, now: u64) -> Link {
+    let (user_stick, factory_stick): (u32, u32) = match side {
+        .Left => (0x8010, 0x603d)
+        .Right => (0x801b, 0x6046)
+    }
+    Link {
+        side: side, cal: Calibration.default(),
+        todo: [
+            Ask.Memory { at: FACTORY_MOTION, len: 24 }, Ask.Memory { at: USER_MOTION, len: 26 },
+            Ask.Memory { at: factory_stick, len: 9 }, Ask.Memory { at: user_stick, len: 11 },
+            Ask.Motion { on: true }, Ask.FullReports, Ask.Lights { mask: LIGHT_ON },
+        ],
+        sent: 0, tries: 0, counter: 0, heard: now, still_off: 0,
+    }
+}
+
+/// Nothing left to ask.
+pub fn Link.is_ready(l: Link) -> bool { l.todo.is_empty() }
+
+pub fn Link.ask(mut l: Link, a: Ask) {
+    if !l.todo.contains(a) { l.todo.push(a) }
+}
+
+/// Wakes the sensor up again, for a controller that came back from sleep.
+priv fn Link.wake(mut l: Link) {
+    l.ask(Ask.Motion { on: true })
+    l.ask(Ask.FullReports)
+}
+
+/// The bytes to send now, if it is time to send any.
+pub fn Link.next(mut l: Link, now: u64) -> Option<Vec<u8>> {
+    if l.todo.is_empty() {
+        if now > l.heard + SILENCE {
+            l.heard = now
+            l.wake()
+        } else {
+            return .None
+        }
+    }
+    let a = l.todo[0]
+    if l.sent != 0 && now < l.sent + PATIENCE { return .None }
+    if l.sent != 0 && l.tries >= TRIES {
+        l.drop_first()
+        // Calibration and lights can be missed. The pointer cannot live without the sensor.
+        match a {
+            .Motion { .. } | .FullReports => l.todo.push(a)
+            .Lights { .. } | .Memory { .. } => {}
+        }
+        return l.next_after_drop(now)
+    }
+    l.sent = now
+    l.tries += 1
+    l.counter = (l.counter + 1) & 0x0f
+    .Some(a.bytes(l.counter))
+}
+
+priv fn Link.next_after_drop(mut l: Link, now: u64) -> Option<Vec<u8>> {
+    if l.todo.is_empty() { return .None }
+    let a = l.todo[0]
+    l.sent = now
+    l.tries = 1
+    l.counter = (l.counter + 1) & 0x0f
+    .Some(a.bytes(l.counter))
+}
+
+priv fn Link.drop_first(mut l: Link) {
+    let _ = try l.todo.remove(0)
+    l.sent = 0
+    l.tries = 0
+}
+
+/// Listens to every report. Full ones only prove the controller is awake; answers move the list on.
+pub fn Link.hear(mut l: Link, b: [u8], now: u64) {
+    if b.len() == 0 { return }
+    if b[0] == 0x30 {
+        l.heard = now
+        return
+    }
+    if l.todo.is_empty() { return }
+    let a = l.todo[0]
+    if !a.answered_by(b) { return }
+    l.heard = now
+    if a is .Memory { at, .. } { l.learn(at, memory_of(b)) }
+    l.drop_first()
+}
+
+/// The sensor sends zeros after a short sleep: half a second of them means it is off.
+pub fn Link.saw_motion(mut l: Link, yes: bool) {
+    if yes {
+        l.still_off = 0
+        return
+    }
+    l.still_off += 1
+    if l.still_off >= 33 {
+        l.still_off = 0
+        l.wake()
+    }
+}
+
+priv fn Link.learn(mut l: Link, at: u32, b: Vec<u8>) {
+    if at == FACTORY_MOTION {
+        l.cal = l.cal.with_motion(b)
+        return
+    }
+    if at == USER_MOTION {
+        if has_mark(b) { l.cal = l.cal.with_motion(b[2..]) }
+        return
+    }
+    if b.len() == 11 {
+        if has_mark(b) { l.cal = l.cal.with_stick(l.side, b[2..]) }
+        return
+    }
+    l.cal = l.cal.with_stick(l.side, b)
+}
+
+/// The owner's own calibration is only there when these two bytes are.
+priv fn has_mark(b: [u8]) -> bool { b.len() > 2 && b[0] == 0xb2 && b[1] == 0xa1 }

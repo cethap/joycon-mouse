@@ -1,0 +1,60 @@
+/// Recordings of real hands, to test with.
+namespace jcmouse
+
+struct Tape { device: u64, link: Link }
+
+/// Writes what the controllers send, untouched, one report per line: side, nanoseconds, hex.
+/// Ctrl-C ends it early and keeps what there is.
+fn record(seconds: f64, path: str) needs { Mac, std.sys.Stdio, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move watcher)?
+    let .Some(hub) = Hub.open() else { std.sys.Stdio.eprintln("no HID"); return }
+    let seats: Vec<Tape> = []
+    let inbox = Inbox.new()
+    let out = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    let counts: [u64; 2] = [0, 0]
+    let worst: u64 = 0
+    while std.perf.now_ns() - start < (seconds * 1.0e9).to_u64() {
+        if (std.sys.Signals.try_recv(watcher)?) is .Some(_) { break }
+        hub.wait(0.05, mut inbox)
+        let now = std.perf.now_ns()
+        for n in inbox.news {
+            if n is .Arrived { device } {
+                if hub.side_of(device) is .Some(side) {
+                    std.sys.Stdio.eprintln("$side connected")
+                    seats.push(Tape { device: device, link: Link.new(side, now) })
+                }
+            }
+        }
+        for p in inbox.packets {
+            for s in mut seats {
+                if s.device == p.device {
+                    s.link.hear(p.bytes[0..p.len], now)
+                    let at = hub.ns_of(p.ticks)
+                    if p.bytes[0] == 0x30 {
+                        counts[if s.link.side == Side.Left { 0u64 } else { 1u64 }] += 1
+                        worst = std.num.max(worst, now - at)
+                        out.push_str(if s.link.side == Side.Left { "L " } else { "R " })
+                        out.push_u64(at)
+                        out.push_byte(' ')
+                        out.push_str(std.enc.hex_str(p.bytes[0..p.len]))
+                        out.push_byte('\n')
+                    }
+                }
+            }
+        }
+        for s in mut seats {
+            if s.link.next(now) is .Some(b) { let _ = hub.send(s.device, b) }
+        }
+    }
+    let whole = std.bytes.Bytes.new()
+    for s in seats {
+        whole.push_str(if s.link.side == Side.Left { "L cal " } else { "R cal " })
+        whole.push_str(std.json.encode(s.link.cal))
+        whole.push_byte('\n')
+    }
+    whole.push_bytes(out.view_of())
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move whole))?
+    std.sys.Stdio.eprintln("left ${counts[0]} right ${counts[1]} worst delivery ${worst / 1000} us")
+}

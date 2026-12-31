@@ -1,0 +1,163 @@
+/// The only file that talks to macOS: controllers in, pointer events out.
+namespace jcmouse
+
+@repr(C) @derive(Copy, Show) pub struct Point { pub x: f64, pub y: f64 }
+@repr(C) @derive(Copy, Show) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+@repr(C) @derive(Copy) pub struct Timebase { pub numer: u32, pub denom: u32 }
+
+pub extern service Mac {
+    fn manager_new(alloc: u64, options: u32) -> u64 = "IOHIDManagerCreate"
+    fn manager_match(m: u64, list: u64) = "IOHIDManagerSetDeviceMatchingMultiple"
+    fn manager_open(m: u64, options: u32) -> i32 = "IOHIDManagerOpen"
+    fn manager_close(m: u64, options: u32) -> i32 = "IOHIDManagerClose"
+    fn manager_schedule(m: u64, run_loop: u64, mode: u64) = "IOHIDManagerScheduleWithRunLoop"
+    fn manager_reports(m: u64, cb: std.ffi.CFn<fn(u64, i32, u64, u32, u32, u64, i64, u64) -> ()>, ctx: u64) = "IOHIDManagerRegisterInputReportWithTimeStampCallback"
+    fn manager_arrivals(m: u64, cb: std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>, ctx: u64) = "IOHIDManagerRegisterDeviceMatchingCallback"
+    fn manager_departures(m: u64, cb: std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>, ctx: u64) = "IOHIDManagerRegisterDeviceRemovalCallback"
+    fn device_property(d: u64, key: u64) -> u64 = "IOHIDDeviceGetProperty"
+    fn device_send(d: u64, kind: u32, id: i64, @ptr bytes: [u8], n: i64) -> i32 = "IOHIDDeviceSetReport"
+    @c_symbol("jcmouse_on_report") fn report_call() -> std.ffi.CFn<fn(u64, i32, u64, u32, u32, u64, i64, u64) -> ()>
+    @c_symbol("jcmouse_on_arrival") fn arrival_call() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>
+    @c_symbol("jcmouse_on_departure") fn departure_call() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> ()>
+
+    fn data_new(alloc: u64, @ptr bytes: [u8], n: i64) -> u64 = "CFDataCreate"
+    fn plist_new(alloc: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData"
+    fn string_new(alloc: u64, s: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn number_read(n: u64, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue"
+    fn dict_get(d: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn release(o: u64) = "CFRelease"
+    fn run_loop() -> u64 = "CFRunLoopGetCurrent"
+    fn run(mode: u64, seconds: f64, once: u8) -> i32 = "CFRunLoopRunInMode"
+
+    fn source_new(state: i32) -> u64 = "CGEventSourceCreate"
+    fn source_no_mute(s: u64, seconds: f64) = "CGEventSourceSetLocalEventsSuppressionInterval"
+    fn source_button(state: i32, button: u32) -> bool = "CGEventSourceButtonState"
+    fn source_flags(state: i32) -> u64 = "CGEventSourceFlagsState"
+    fn event_new(source: u64) -> u64 = "CGEventCreate"
+    fn event_where(e: u64) -> Point = "CGEventGetLocation"
+    fn event_mouse(source: u64, kind: u32, move at: Point, button: u32) -> u64 = "CGEventCreateMouseEvent"
+    fn event_wheel(source: u64, units: u32, wheels: u32, up: i32, right: i32, third: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    fn event_key(source: u64, key: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    fn event_set(e: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn event_flags(e: u64, flags: u64) = "CGEventSetFlags"
+    fn event_post(tap: u32, e: u64) = "CGEventPost"
+    fn displays(max: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetActiveDisplayList"
+    fn display_bounds(id: u32) -> Rect = "CGDisplayBounds"
+    fn may_control() -> bool = "AXIsProcessTrusted"
+    fn ask_control(options: u64) -> bool = "AXIsProcessTrustedWithOptions"
+    fn ask_listen(kind: u32) -> bool = "IOHIDRequestAccess"
+
+    fn parent() -> i32 = "getppid"
+    fn program(@ptr mut into: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+    fn urgent(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn timebase(mut t: Timebase) -> i32 = "mach_timebase_info"
+}
+
+/// One report as it came, with the moment macOS received it.
+@derive(Copy) pub struct Packet { pub device: u64, pub ticks: u64, pub len: u64, pub bytes: [u8; 49] }
+
+@derive(Copy) pub enum News { Arrived { device: u64 }, Left { device: u64 } }
+
+/// Where the callbacks leave things for the main loop. They do nothing else.
+pub struct Inbox { pub packets: Vec<Packet>, pub news: Vec<News> }
+
+pub fn Inbox.new() -> Inbox { Inbox { packets: Vec.with_capacity<Packet>(64), news: [] } }
+
+/// More than two seconds of both controllers: past this the loop is stuck, and old motion is worthless.
+const MOST_PACKETS: u64 = 256
+
+@c_fn("jcmouse_on_report")
+pub fn on_report(ctx: u64, _result: i32, device: u64, _kind: u32, _id: u32, at: u64, len: i64, ticks: u64) {
+    if at == 0 || len <= 0 { return }
+    provide { std.Unsafe } {
+        let from: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(at)
+        let n = std.num.min(len.to_u64(), REPORT_BYTES)
+        let p = Packet { device: device, ticks: ticks, len: n, bytes: [0u8; 49] }
+        for i in 0u64..n { p.bytes[i] = from.read_at(i) }
+        let _ = std.hot.try_with_box_mut<Inbox, ()>(ctx) { box => if box.packets.len() < MOST_PACKETS { box.packets.push(p) } }
+    }
+}
+
+@c_fn("jcmouse_on_arrival")
+pub fn on_arrival(ctx: u64, _result: i32, _sender: u64, device: u64) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(ctx) { box => box.news.push(News.Arrived { device: device }) }
+}
+
+@c_fn("jcmouse_on_departure")
+pub fn on_departure(ctx: u64, _result: i32, _sender: u64, device: u64) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(ctx) { box => box.news.push(News.Left { device: device }) }
+}
+
+const UTF8: u32 = 0x08000100
+const NUMBER_I64: i64 = 4
+const OUTPUT_REPORT: u32 = 1
+
+/// The HID manager listening to every Joy-Con, and the box its callbacks fill.
+pub struct Hub { manager: u64, mode: u64, box: u64, product_key: u64, to_ns: f64 }
+
+/// Core Foundation values from their XML, which spares building them one by one. 0 if it is wrong.
+fn plist(inside: str) -> u64 needs { Mac } {
+    let raw = std.bytes.of_str("<?xml version=\"1.0\"?><plist version=\"1.0\">$inside</plist>")
+    let data = Mac.data_new(0, raw, raw.len().to_i64())
+    let made = Mac.plist_new(0, data, 0, 0, 0)
+    Mac.release(data)
+    made
+}
+
+/// Asks macOS to let this program move the pointer. Only asking puts it in the list of Privacy &
+/// Security > Accessibility: without this the person finds nothing there to allow.
+pub fn ask_for_control() -> bool needs { Mac } {
+    let options = plist("<dict><key>AXTrustedCheckOptionPrompt</key><true/></dict>")
+    let yes = Mac.ask_control(options)
+    if options != 0 { Mac.release(options) }
+    yes
+}
+
+pub fn Hub.open() -> Option<Hub> needs { Mac } {
+    let list = plist("<array><dict><key>VendorID</key><integer>$VENDOR</integer><key>ProductID</key><integer>$LEFT</integer></dict><dict><key>VendorID</key><integer>$VENDOR</integer><key>ProductID</key><integer>$RIGHT</integer></dict></array>")
+    if list == 0 { return .None }
+    let base = Timebase { numer: 1, denom: 1 }
+    let _ = Mac.timebase(mut base)
+    let hub = Hub {
+        manager: Mac.manager_new(0, 0), mode: Mac.string_new(0, c"kCFRunLoopDefaultMode", UTF8),
+        box: std.hot.box_new<Inbox>(Inbox.new()), product_key: Mac.string_new(0, c"ProductID", UTF8),
+        to_ns: base.numer.to_f64() / base.denom.to_f64(),
+    }
+    Mac.manager_match(hub.manager, list)
+    Mac.release(list)
+    Mac.manager_arrivals(hub.manager, Mac.arrival_call(), hub.box)
+    Mac.manager_departures(hub.manager, Mac.departure_call(), hub.box)
+    Mac.manager_reports(hub.manager, Mac.report_call(), hub.box)
+    Mac.manager_schedule(hub.manager, Mac.run_loop(), hub.mode)
+    if Mac.manager_open(hub.manager, 0) != 0 {
+        // The same story with Input Monitoring: asking puts this program in its list.
+        let _ = Mac.ask_listen(1)
+        return .None
+    }
+    .Some(hub)
+}
+
+/// Sleeps until something arrives or `seconds` pass, then hands over all that came.
+pub fn Hub.wait(h: Hub, seconds: f64, mut into: Inbox) needs { Mac } {
+    into.packets.clear()
+    into.news.clear()
+    let _ = Mac.run(h.mode, seconds, 1)
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(h.box) { box =>
+        std.mem.swap(mut box.packets, mut into.packets)
+        std.mem.swap(mut box.news, mut into.news)
+    }
+}
+
+pub fn Hub.side_of(h: Hub, device: u64) -> Option<Side> needs { Mac } {
+    let n = Mac.device_property(device, h.product_key)
+    if n == 0 { return .None }
+    let v: i64 = 0
+    if Mac.number_read(n, NUMBER_I64, mut v) == 0 { return .None }
+    Side.of_product(v)
+}
+
+pub fn Hub.ns_of(h: Hub, ticks: u64) -> u64 { (ticks.to_f64() * h.to_ns).to_u64() }
+
+pub fn Hub.send(_h: Hub, device: u64, b: Vec<u8>) -> bool needs { Mac } {
+    Mac.device_send(device, OUTPUT_REPORT, b[0].to_i64(), b, b.len().to_i64()) == 0
+}

@@ -1,0 +1,111 @@
+/// Turns the engine's actions into macOS events.
+namespace jcmouse
+
+const FIELD_CLICKS: u32 = 1
+const FIELD_DELTA_X: u32 = 4
+const FIELD_DELTA_Y: u32 = 5
+const HARDWARE: i32 = 1
+const KEY_RETURN: u16 = 36
+const KEY_UP: u16 = 126
+/// Control, function and keypad: what the keyboard itself sends for control and an arrow.
+const CONTROL_ARROW: u64 = 0x00a40000
+
+/// Holds the event source; without one of its own, macOS would mute the trackpad after each event.
+pub struct Pointer { source: u64, last: Point }
+
+pub fn Pointer.open() -> Pointer needs { Mac } {
+    let s = Mac.source_new(HARDWARE)
+    if s != 0 { Mac.source_no_mute(s, 0.0) }
+    Pointer { source: s, last: where_now() }
+}
+
+pub fn where_now() -> Point needs { Mac } {
+    let e = Mac.event_new(0)
+    if e == 0 { return Point { x: std.f64.NAN, y: 0.0 } }
+    let p = Mac.event_where(e)
+    Mac.release(e)
+    p
+}
+
+priv fn number_of(b: Button) -> u32 { match b { .Left => 0, .Right => 1, .Middle => 2, .Back => 3, .Forward => 4 } }
+
+/// The event kinds of macOS: pressing, releasing and dragging each button.
+priv fn kinds_of(b: Button) -> (u32, u32, u32) {
+    match b {
+        .Left => (1, 2, 6)
+        .Right => (3, 4, 7)
+        .Middle | .Back | .Forward => (25, 26, 27)
+    }
+}
+
+priv fn Pointer.mouse(mut p: Pointer, kind: u32, at: Point, button: u32, clicks: u32) needs { Mac } {
+    let e = Mac.event_mouse(p.source, kind, at, button)
+    if e == 0 { return }
+    if clicks != 0 { Mac.event_set(e, FIELD_CLICKS, clicks.to_i64()) }
+    let d = at.sub(p.last)
+    Mac.event_set(e, FIELD_DELTA_X, std.f64.round(d.x).to_i64())
+    Mac.event_set(e, FIELD_DELTA_Y, std.f64.round(d.y).to_i64())
+    // Command, shift and the rest held on the keyboard count for the click.
+    Mac.event_flags(e, Mac.source_flags(HARDWARE))
+    Mac.event_post(0, e)
+    Mac.release(e)
+    p.last = at
+}
+
+pub fn Pointer.play(mut p: Pointer, a: Act) needs { Mac } {
+    match a {
+        .Move { at, held } => {
+            if held is .Some(b) {
+                let (_, _, drag) = kinds_of(b)
+                p.mouse(drag, at, number_of(b), 0)
+            } else {
+                p.mouse(5, at, 0, 0)
+            }
+        }
+        .Down { button, at, clicks } => { let (down, _, _) = kinds_of(button); p.mouse(down, at, number_of(button), clicks) }
+        .Up { button, at, clicks } => { let (_, up, _) = kinds_of(button); p.mouse(up, at, number_of(button), clicks) }
+        .Wheel { up, right } => {
+            let e = Mac.event_wheel(p.source, 0, 2, up, -right, 0)
+            if e != 0 {
+                Mac.event_flags(e, Mac.source_flags(HARDWARE))
+                Mac.event_post(0, e)
+                Mac.release(e)
+            }
+        }
+        .Tap { key } => match key {
+            .Return => p.key(KEY_RETURN, Mac.source_flags(HARDWARE))
+            .MissionControl => p.key(KEY_UP, CONTROL_ARROW)
+        }
+        .Paused { .. } | .Speed { .. } => {}
+    }
+}
+
+priv fn Pointer.key(p: Pointer, code: u16, flags: u64) needs { Mac } {
+    for down in [true, false] {
+        let e = Mac.event_key(p.source, code, down)
+        if e == 0 { return }
+        Mac.event_flags(e, flags)
+        Mac.event_post(0, e)
+        Mac.release(e)
+    }
+}
+
+pub fn screens_now() -> Vec<Rect> needs { Mac } {
+    let ids: [u32; 16] = [0u32; 16]
+    let n: u32 = 0
+    if Mac.displays(16, mut ids, mut n) != 0 { return [] }
+    let out: Vec<Rect> = []
+    for i in 0u64..std.num.min(n.to_u64(), 16u64) {
+        let r = Mac.display_bounds(ids[i])
+        if r.w > 0.0 && r.h > 0.0 { out.push(r) }
+    }
+    out
+}
+
+/// Releases whatever a mouse that died left pressed.
+pub fn let_go() needs { Mac } {
+    let p = Pointer.open()
+    for b in BUTTONS {
+        if Mac.source_button(0, number_of(b)) { p.play(Act.Up { button: b, at: p.last, clicks: 1 }) }
+    }
+}

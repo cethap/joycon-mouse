@@ -1,0 +1,19 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+      - run: ./build.sh
+  # The engine only: there is no Linux program yet.
+  linux:
+    strategy:
+      matrix: { arch: [amd64, arm64] }
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ARCHS=${{ matrix.arch }} tools/check-linux.sh

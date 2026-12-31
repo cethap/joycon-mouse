@@ -1,0 +1,255 @@
+/// The working mouse: one loop that sleeps until a report, a due movement or a signal.
+namespace jcmouse
+
+struct Seat { device: u64, link: Link, battery: u8, calibrated: bool }
+
+/// How the loop is doing, for `doctor` and for the person who asks with `--stats`.
+@derive(Copy) struct Health { reports: u64, late: u64, busy: u64, events: u64, slowest: u64, waited: u64, over_5ms: u64 }
+
+const MOST_SLEEP: u64 = 200_000_000
+/// How often the settings file is looked at, so a change is felt while it is being tried.
+const LOOK: u64 = 250_000_000
+const SECOND: u64 = 1_000_000_000
+
+pub enum Ending { Asked, Orphan, TimeUp, NoHid }
+
+/// Runs until a signal, until its parent dies, or for `seconds` if that is not 0.
+/// With `quiet` nothing is sent to macOS: the same work, measured without moving the pointer.
+fn run(dir: str, seconds: f64, quiet: bool, stats: bool) -> Ending
+    needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move watcher)?
+    let .Some(hub) = Hub.open() else { return Ending.NoHid }
+    // Interactive priority: a mouse that waits its turn is a mouse that stutters.
+    let _ = Mac.urgent(0x21, 0)
+    let config = read_config(dir)
+    let known = config_text(dir)
+    let memory = read_memory(dir)
+    let pointer = Pointer.open()
+    let engine = Engine.new(config.settings(), screens_now(), pointer.last)
+    let seats: Vec<Seat> = []
+    let inbox = Inbox.new()
+    let acts: Vec<Act> = []
+    let health = Health { reports: 0, late: 0, busy: 0, events: 0, slowest: 0, waited: 0, over_5ms: 0 }
+    let start = std.perf.now_ns()
+    let parent = Mac.parent()
+    let chores = start + SECOND
+    let look = start + LOOK
+    let told = Status {}
+    let keep = start + 30 * SECOND
+    let ending = Ending.Asked
+    std.sys.Stdio.eprintln("jcmouse: ready. Press any button on a Joy-Con to wake it.")
+
+    while true {
+        let before = std.perf.now_ns()
+        let until = std.num.min(engine.due() ?? std.u64.MAX, before + MOST_SLEEP)
+        hub.wait(if until > before { (until - before).to_f64() / 1.0e9 } else { 0.0 }, mut inbox)
+        let now = std.perf.now_ns()
+
+        for n in inbox.news {
+            match n {
+                .Arrived { device } => {
+                    if hub.side_of(device) is .Some(side) {
+                        seats.retain { s => s.device != device && s.link.side != side }
+                        seats.push(Seat { device: device, link: Link.new(side, now), battery: 4, calibrated: false })
+                        engine.arrive(side, memory.of(side), now)
+                        std.sys.Stdio.eprintln("jcmouse: ${side_name(side)} connected")
+                        if memory.of(side).norm() == 0.0 {
+                            std.sys.Stdio.eprintln("jcmouse: first time with this one: leave it still on a table for 3 seconds, or the pointer will drift")
+                        }
+                    }
+                }
+                .Left { device } => {
+                    for s in seats {
+                        if s.device == device {
+                            memory.learn(engine, s.link.side)
+                            engine.leave(s.link.side, mut acts)
+                            std.sys.Stdio.eprintln("jcmouse: ${side_name(s.link.side)} disconnected")
+                        }
+                    }
+                    seats.retain { s => s.device != device }
+                }
+            }
+        }
+
+        if !inbox.packets.is_empty() && !quiet { engine.sync(where_now(), now) }
+        for p in inbox.packets {
+            for s in mut seats {
+                if s.device != p.device { continue }
+                s.link.hear(p.bytes[0..p.len], now)
+                let .Some(r) = Report.parse(s.link.side, p.bytes[0..p.len]) else { continue }
+                s.link.saw_motion(r.has_motion)
+                engine.report(s.link.side, s.link.cal, r, now, mut acts)
+                health.reports += 1
+                let wait = now - std.num.min(now, hub.ns_of(p.ticks))
+                health.late = std.num.max(health.late, wait)
+                health.waited += wait
+                if wait > 5_000_000 { health.over_5ms += 1 }
+                if r.battery <= 1 && s.battery > 1 && !r.charging {
+                    std.sys.Stdio.eprintln("jcmouse: ${side_name(s.link.side)} is almost out of battery")
+                }
+                s.battery = r.battery
+                if !s.calibrated && engine.lessons(s.link.side) > 0 {
+                    s.calibrated = true
+                    memory.learn(engine, s.link.side)
+                    let _ = save(dir, "memory.json", std.json.encode(memory))
+                    std.sys.Stdio.eprintln("jcmouse: ${side_name(s.link.side)} calibrated on the table")
+                }
+            }
+        }
+        engine.tick(now, mut acts)
+
+        for a in acts {
+            if !quiet { pointer.play(a) }
+            match a {
+                .Paused { on } => {
+                    for s in mut seats { s.link.ask(Ask.Lights { mask: if on { LIGHT_PAUSED } else { LIGHT_ON } }) }
+                    std.sys.Stdio.eprintln(if on { "jcmouse: paused" } else { "jcmouse: on" })
+                }
+                .Speed { value } => {
+                    config.speed = std.f64.round(value * 100.0) / 100.0
+                    let _ = save(dir, "config.json", std.json.encode(config))
+                    known = config_text(dir)
+                    std.sys.Stdio.eprintln("jcmouse: speed ${config.speed}")
+                }
+                .Move { .. } | .Down { .. } | .Up { .. } | .Wheel { .. } | .Tap { .. } => health.events += 1
+            }
+        }
+        acts.clear()
+        for s in mut seats { if s.link.next(now) is .Some(b) { let _ = hub.send(s.device, b) } }
+
+        let spent = std.perf.now_ns() - now
+        health.busy += spent
+        if !inbox.packets.is_empty() { health.slowest = std.num.max(health.slowest, spent) }
+
+        if !quiet {
+            let status = Status { running: true, paused: engine.paused }
+            for s in seats {
+                let side = s.link.side
+                status = status.with(side, SeatStatus { here: true, battery: s.battery, calibrated: s.calibrated || memory.of(side).norm() > 0.0 })
+            }
+            if status != told {
+                told = status
+                let _ = save(dir, "status.json", std.json.encode(status))
+            }
+        }
+        if now >= look && !engine.any_held() {
+            look = now + LOOK
+            let text = config_text(dir)
+            if text != known {
+                if changed_config(text) is .Some(c) {
+                    config = c
+                    engine.set = c.settings()
+                }
+                known = move text
+            }
+        }
+        if now >= chores {
+            chores = now + SECOND
+            engine.set_screens(screens_now())
+            if Mac.parent() != parent { ending = Ending.Orphan; break }
+            if now >= keep {
+                keep = now + 30 * SECOND
+                for s in seats { memory.learn(engine, s.link.side) }
+                let _ = save(dir, "memory.json", std.json.encode(memory))
+            }
+        }
+        if (std.sys.Signals.try_recv(watcher)?) is .Some(_) { break }
+        if seconds > 0.0 && (now - start).to_f64() > seconds * 1.0e9 { ending = Ending.TimeUp; break }
+    }
+
+    if !quiet { let _ = save(dir, "status.json", std.json.encode(Status {})) }
+    engine.release_all(mut acts)
+    for a in acts { if !quiet { pointer.play(a) } }
+    for s in seats { memory.learn(engine, s.link.side) }
+    let _ = save(dir, "memory.json", std.json.encode(memory))
+    if stats {
+        let n = std.num.max(health.reports, 1u64)
+        std.sys.Stdio.eprintln("reports ${health.reports}, lost readings ${engine.lost(Side.Left) + engine.lost(Side.Right)}, events ${health.events}")
+        std.sys.Stdio.eprintln("work per report ${health.busy / n / 1000} us, slowest ${health.slowest / 1000} us, from macOS to here ${health.waited / n / 1000} us, longest ${health.late / 1000} us, over 5 ms ${health.over_5ms} times")
+    }
+    ending
+}
+
+priv fn Memory.learn(mut m: Memory, e: Engine, side: Side) {
+    let b = e.bias(side)
+    if side == Side.Left { m.left = b } else { m.right = b }
+}
+
+pub fn side_name(s: Side) -> str { if s == Side.Left { "left Joy-Con" } else { "right Joy-Con" } }
+
+/// `kept`: started by the application and not from a terminal.
+/// Keeps the mouse alive: runs it as a child, lets go of its buttons if it dies, starts it again.
+fn supervise(dir: str, kept: bool) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move watcher)?
+    let me = program_path()
+    let falls: u64 = 0
+    let parent = Mac.parent()
+    while true {
+        let born = std.perf.now_ns()
+        let cmd = std.sys.Command { args: ["work", "--dir", dir.clone()], stdout: .Inherit, stderr: .Inherit, ..std.sys.command(me) }
+        let child = std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        let asked = false
+        let exit: Option<std.sys.Exit> = .None
+        while exit is .None {
+            exit = child.wait_within(250_000_000) ?? .Some(std.sys.Exit.Unknown)
+            let heard: Option<std.sys.Signal> = std.sys.Signals.try_recv(watcher) ?? .None
+            // From an application, the mouse goes when the application does.
+            if heard is .Some(_) || (kept && Mac.parent() != parent) {
+                // The child notices by itself when this process ends, and leaves in order.
+                asked = true
+                let _ = child.wait_within(300_000_000) ?? .None
+                break
+            }
+        }
+        if asked {
+            // Ctrl-C reaches the child too, and by now it has left in order. If only this
+            // process was told to stop, end the child and let go of what it held.
+            child.abort()
+            let_go()
+            let _ = save(dir, "status.json", std.json.encode(Status {}))
+            return 0
+        }
+        let code = child.close_exit()?
+        let_go()
+        let _ = save(dir, "status.json", std.json.encode(Status {}))
+        if code is .Code { code: 0 } { return 0 }
+        if code is .Code { code: 2 } { return 2 }
+        // Falling again and again is not something a restart fixes.
+        falls = if std.perf.now_ns() - born > 60 * SECOND { 1 } else { falls + 1 }
+        if falls > 5 {
+            std.sys.Stdio.eprintln("jcmouse: it keeps stopping; giving up")
+            return 1
+        }
+        std.sys.Stdio.eprintln("jcmouse: stopped unexpectedly, starting again")
+        std.sys.Clock.sleep(std.time.millis((200 * falls).to_i64()))
+    }
+    0
+}
+
+/// The practice window lives next to this program and tunes the mouse through it.
+fn open_window(me: str, dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(std.path.parent(me) ?? ".", "practice")
+    let cmd = std.sys.Command { args: [me.clone(), dir.clone()], stdout: .Inherit, stderr: .Inherit, ..std.sys.command(path) }
+    std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+}
+
+/// The application: the mouse works while its window is open.
+fn run_app(dir: str) -> u8 needs { Mac, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let me = program_path()
+    let cmd = std.sys.Command { args: ["keep", "--dir", dir.clone()], stdout: .Inherit, stderr: .Inherit, ..std.sys.command(me.clone()) }
+    let keeper = std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+    defer keeper.abort()
+    let window = open_window(me, dir)?
+    match window.close_exit()? { .Code { code } => code, .Signal { .. } | .Unknown => 1 }
+}
+
+fn program_path() -> str needs { Mac } {
+    let b = Vec.filled<u8>(4096, 0)
+    let n: u32 = 4096
+    if Mac.program(mut b, mut n) != 0 { return "jcmouse" }
+    let end: u64 = 0
+    while end < b.len() && b[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(b[0..end]) ?? "jcmouse"
+}

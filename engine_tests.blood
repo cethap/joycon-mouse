@@ -1,0 +1,420 @@
+namespace jcmouse
+
+const TRIGGER: Pad = Pad { trigger: true }
+
+test "a click is one press and one release in the same place" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.still(5)
+    r.with(Pad.none())
+    assert r.said() == "down L1, up L1"
+    let a: Option<Point> = .None
+    let b: Option<Point> = .None
+    for x in r.acts {
+        if x is .Down { at, .. } { a = .Some(at) }
+        if x is .Up { at, .. } { b = .Some(at) }
+    }
+    let .Some(p) = a else { assert false; return }
+    let .Some(q) = b else { assert false; return }
+    assert p.x == q.x && p.y == q.y
+}
+
+test "the jerk of the trigger moves neither the click nor the release" {
+    let r = Rig.new()
+    r.shaky(0.0, 0.0, 40)
+    let aimed = r.engine.position()
+    // As recorded from the owner: one degree and a half before the button closes, more after.
+    r.turn(4.0, -14.0, 2)
+    r.turn(8.0, -28.0, 2)
+    r.pad = TRIGGER
+    r.turn(8.0, -30.0, 2)
+    r.turn(4.0, -10.0, 5)
+    r.pad = Pad.none()
+    r.turn(-4.0, 16.0, 4)
+    r.still(10)
+    for a in r.acts {
+        if a is .Down { at, .. } { assert at.sub(aimed).size() < 6.0 }
+        if a is .Up { at, .. } { assert at.sub(aimed).size() < 6.0 }
+    }
+    assert r.said() == "down L1, up L1"
+    assert r.engine.position().sub(aimed).size() < 16.0
+    for a in r.acts { if a is .Move { held, .. } { assert held is .None } }
+}
+
+test "two quick clicks with a trembling hand are a double click, almost on the same pixel" {
+    let r = Rig.new()
+    r.shaky(0.0, 0.0, 20)
+    for _ in 0u64..3 {
+        r.pad = TRIGGER
+        r.shaky(0.0, 0.0, 5)
+        r.pad = Pad.none()
+        r.shaky(0.0, 0.0, 7)
+    }
+    assert r.said() == "down L1, up L1, down L2, up L2, down L3, up L3"
+    let places: Vec<Point> = []
+    for a in r.acts { if a is .Down { at, .. } { places.push(at) } }
+    assert places[0].sub(places[1]).size() < 4.0 && places[1].sub(places[2]).size() < 4.0
+}
+
+/// The owner missed a small circle, corrected, clicked again, and was pulled back to the miss.
+test "clicking again after a small correction lands on the correction" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.still(5)
+    r.pad = Pad.none()
+    r.still(9)
+    r.turn(8.0, 0.0, 4) // about 7 pixels to the right
+    r.still(6)
+    let meant = r.engine.position()
+    r.with(TRIGGER)
+    let places: Vec<Point> = []
+    for a in r.acts { if a is .Down { at, .. } { places.push(at) } }
+    assert places.len() == 2
+    assert places[1].x > places[0].x + 4.0 && places[1].sub(meant).size() < 1.5
+}
+
+/// Measured in 260 clicks: letting go of the trigger turns the hand 0.36 degrees to the left in a
+/// tenth of a second, always to the same side.
+test "the rebound of the trigger does not push the pointer away" {
+    let r = Rig.new()
+    let start = r.engine.position()
+    for _ in 0u64..10 {
+        r.pad = TRIGGER
+        r.turn(-1.6, 0.6, 8)
+        r.pad = Pad.none()
+        r.turn(-4.8, 2.4, 3)
+        r.turn(-2.6, 0.2, 3)
+        r.still(40)
+    }
+    // Less than a pixel per click; it was more than three.
+    assert r.engine.position().sub(start).size() < 10.0
+}
+
+test "leaving quickly after a click is not held back" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.still(5)
+    r.with(Pad.none())
+    let from = r.engine.position()
+    r.turn(80.0, 0.0, 5) // 75 ms
+    assert r.engine.position().x > from.x + 60.0
+}
+
+test "slow clicks, and clicks on different things, are single" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    r.still(50)
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    r.still(8)
+    r.turn(90.0, 0.0, 6)
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    assert r.said() == "down L1, up L1, down L1, up L1, down L1, up L1"
+}
+
+test "holding and moving drags, without a jump at the start, and drops where it was" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.turn(40.0, 0.0, 30)
+    r.still(10)
+    let dropped = r.engine.position()
+    r.with(Pad.none())
+    let last: Option<Point> = .None
+    let moves = 0u64
+    let worst: f64 = 0.0
+    let up: Option<Point> = .None
+    for a in r.acts {
+        if a is .Move { at, held } {
+            if held is .Some(b) {
+                assert b == Button.Left
+                moves += 1
+                if last is .Some(l) { worst = std.f64.max(worst, at.sub(l).size()) }
+                last = .Some(at)
+            }
+        }
+        if a is .Up { at, .. } { up = .Some(at) }
+    }
+    // No step longer than what the hand itself does in the two readings of a step.
+    let feel = Feel {}
+    assert moves > 40 && worst < 40.0 * feel.gain(40.0) * SAMPLE * 2.0 * 1.15
+    let .Some(u) = up else { assert false; return }
+    assert u.sub(dropped).size() < 1.0
+}
+
+test "a long press with a trembling hand is not a drag" {
+    let r = Rig.new()
+    r.shaky(0.0, 0.0, 20)
+    r.pad = TRIGGER
+    r.shaky(0.0, 0.0, 130) // 2 s
+    let dragged = 0u64
+    for a in r.acts { if a is .Move { held, .. } { if held is .Some(_) { dragged += 1 } } }
+    assert dragged == 0 && r.engine.is_held(Button.Left)
+}
+
+test "a controller that goes silent while dragging lets go, and does not press again by itself" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.turn(40.0, 0.0, 10)
+    r.lose = 60 // 0.9 s
+    r.turn(0.0, 0.0, 61)
+    assert r.said() == "down L1, up L1"
+    r.still(20) // it is back, still pressed
+    assert r.said() == "down L1, up L1"
+    r.with(Pad.none())
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    assert r.said() == "down L1, up L1, down L1, up L1"
+}
+
+test "a late report of 150 ms does not break a drag" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.turn(40.0, 0.0, 10)
+    r.lose = 10
+    r.turn(40.0, 0.0, 15)
+    assert r.said() == "down L1"
+}
+
+test "unplugging lets go of everything at once" {
+    let r = Rig.new()
+    r.with(Pad { trigger: true, shoulder: true })
+    r.engine.leave(Side.Right, mut r.acts)
+    assert r.said() == "down L1, down R1, up L1, up R1"
+    assert !r.engine.any_held()
+}
+
+test "waking a controller with a button does not click" {
+    let r = Rig.new()
+    r.engine.leave(Side.Right, mut r.acts)
+    r.engine.arrive(Side.Right, V3.zero(), r.now)
+    r.with(TRIGGER)
+    r.still(5)
+    r.with(Pad.none())
+    assert r.said() == ""
+    r.with(TRIGGER)
+    assert r.said() == "down L1"
+}
+
+test "a trigger let go in the same report as plus is not left pressed" {
+    let r = Rig.new()
+    r.with(Pad { trigger: true, menu: true })
+    r.engine.set.feel.speed = 1.0
+    r.stick = Point { x: 0.0, y: 1.0 } // changing the speed, so plus does not pause
+    r.still(20)
+    r.stick = Point { x: 0.0, y: 0.0 }
+    r.with(Pad.none())
+    assert !r.engine.any_held()
+    assert r.said() == "down L1, speed, up L1"
+    assert r.engine.set.feel.speed > 1.1
+}
+
+test "plus pauses, lets go, ignores the hand, and comes back in place" {
+    let r = Rig.new()
+    r.with(TRIGGER)
+    r.with(Pad { trigger: true, menu: true })
+    r.with(TRIGGER)
+    assert r.said() == "down L1, up L1, pause"
+    let p = r.engine.position()
+    r.with(Pad.none())
+    r.turn(90.0, 30.0, 20)
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    assert r.engine.position().sub(p).size() == 0.0
+    r.with(Pad { menu: true })
+    r.with(Pad.none())
+    assert r.said() == "down L1, up L1, pause, go"
+    r.turn(90.0, 0.0, 10)
+    assert r.engine.position().x > p.x + 50.0
+}
+
+test "the clutch lifts the mouse and the precision button slows it" {
+    let r = Rig.new()
+    let p = r.engine.position()
+    r.pad = Pad { bottom: true }
+    r.still(2)
+    r.turn(60.0, 0.0, 20)
+    r.still(20)
+    r.with(Pad.none())
+    assert r.engine.position().sub(p).size() < 1.0
+    r.turn(40.0, 0.0, 10)
+    r.still(20)
+    let normal = r.engine.position().x - p.x
+    r.with(Pad { inner: true })
+    let q = r.engine.position().x
+    r.turn(40.0, 0.0, 10)
+    r.still(20)
+    let slow = r.engine.position().x - q
+    assert std.f64.abs(slow / normal - 0.35) < 0.03
+}
+
+test "both hands holding the same button is one press" {
+    let r = Rig.new()
+    r.engine.arrive(Side.Left, V3.zero(), r.now)
+    r.side = Side.Left
+    r.still(2)
+    r.with(TRIGGER)
+    r.side = Side.Right
+    r.with(TRIGGER)
+    r.with(Pad.none())
+    assert r.said() == "down L1"
+    r.side = Side.Left
+    r.with(Pad.none())
+    assert r.said() == "down L1, up L1"
+}
+
+test "the stick scrolls: slow at first, faster at the edge, and stops when let go" {
+    let r = Rig.new()
+    r.stick = Point { x: 0.02, y: 0.12 } // a stick that does not rest in the middle
+    r.still(60)
+    assert r.wheel().0 == 0
+    r.stick = Point { x: 0.05, y: 0.35 }
+    r.still(66)
+    let slow = r.wheel().0
+    r.acts.clear()
+    r.stick = Point { x: 0.05, y: 1.0 }
+    r.still(66)
+    let fast = r.wheel().0
+    assert slow > 40 && fast > slow * 6 && fast < 3000
+    assert r.wheel().1 == 0
+    r.stick = Point { x: 0.0, y: 0.0 }
+    r.still(20)
+    r.acts.clear()
+    r.still(20)
+    assert r.wheel().0 == 0
+    r.stick = Point { x: -1.0, y: 0.1 }
+    r.still(20)
+    assert r.wheel().1 < -100 && r.wheel().0 == 0
+}
+
+test "a controller that dies while scrolling stops scrolling" {
+    let r = Rig.new()
+    r.stick = Point { x: 0.0, y: 1.0 }
+    r.still(20)
+    r.lose = 200
+    r.still(30)
+    r.acts.clear()
+    r.still(100)
+    assert r.acts.is_empty()
+}
+
+test "the pointer never leaves the screens, and crosses between them" {
+    let r = Rig.on([LAPTOP, Rect { x: 1496.0, y: -200.0, w: 1920.0, h: 1080.0 }])
+    r.turn(200.0, 0.0, 60)
+    assert r.engine.position().x > 3000.0
+    r.turn(200.0, -40.0, 100)
+    let p = r.engine.position()
+    assert p.x < 3416.0 && p.y < 880.0
+    r.turn(-300.0, 0.0, 200)
+    assert r.engine.position().x == 0.0
+    r.engine.set_screens([LAPTOP])
+    r.turn(300.0, 55.0, 100)
+    assert r.engine.position().x < 1496.0 && r.engine.position().y == 0.0
+}
+
+test "pushing against an edge is forgotten, so coming back is immediate" {
+    let r = Rig.new()
+    r.turn(300.0, 0.0, 100)
+    let edge = r.engine.position().x
+    r.turn(-60.0, 0.0, 5)
+    assert r.engine.position().x < edge - 40.0
+}
+
+test "another mouse wins, and its place is kept" {
+    let r = Rig.new()
+    r.turn(20.0, 0.0, 10)
+    // The system answers late: an old place of ours is not another mouse.
+    let old = r.engine.position()
+    r.turn(20.0, 0.0, 2)
+    r.engine.sync(old, r.now)
+    assert r.engine.position().x > old.x
+    r.engine.sync(Point { x: 100.0, y: 100.0 }, r.now)
+    r.turn(60.0, 0.0, 10)
+    assert r.engine.position().x == 100.0
+    r.turn(60.0, 0.0, 30)
+    assert r.engine.position().x > 150.0
+}
+
+test "movement is shown in small steps between reports" {
+    let r = Rig.new()
+    r.turn(60.0, 0.0, 10)
+    r.acts.clear()
+    r.turn(60.0, 0.0, 10)
+    let moves = 0u64
+    for a in r.acts { if a is .Move { .. } { moves += 1 } }
+    assert moves >= 19 && moves <= 21
+}
+
+/// Whatever the hands, Bluetooth and other mice do: presses and releases always alternate, the
+/// pointer is always on a screen, and nothing stays pressed once the controllers are gone.
+test "no chaos leaves a button pressed or the pointer lost" {
+    verify.property(seed: 2026, trials: 250) { mut t =>
+        let r = Rig.new()
+        r.engine.arrive(Side.Left, V3.zero(), r.now)
+        let down: [bool; 5] = [false; 5]
+        let ok = true
+        for _ in 0u64..60 {
+            r.side = if t.pick(3) == 0 { Side.Left } else { Side.Right }
+            let bits = t.pick(1024)
+            let some = t.pick(3) == 0
+            r.pad = if some { Pad.none() } else {
+                Pad {
+                    trigger: bits & 1 != 0, shoulder: bits & 2 != 0, stick: bits & 4 != 0, outer: bits & 8 != 0,
+                    inner: bits & 16 != 0, top: bits & 32 != 0, bottom: bits & 64 != 0, menu: bits & 128 != 0,
+                    rail_front: bits & 256 != 0, rail_back: bits & 512 != 0,
+                }
+            }
+            r.stick = Point { x: t.pick(200).to_f64() / 100.0 - 1.0, y: t.pick(200).to_f64() / 100.0 - 1.0 }
+            match t.pick(12) {
+                0 => r.lose = t.pick(70)
+                1 => r.engine.leave(r.side, mut r.acts)
+                2 => r.engine.sync(Point { x: t.pick(3000).to_f64(), y: t.pick(3000).to_f64() }, r.now)
+                3 => r.engine.sync(Point { x: std.f64.NAN, y: 0.0 }, r.now)
+                4 => r.now += t.pick(3_000_000_000)
+                _ => {}
+            }
+            r.turn(t.pick(1200).to_f64() - 600.0, t.pick(1200).to_f64() - 600.0, 1 + t.pick(4))
+        }
+        r.engine.leave(Side.Left, mut r.acts)
+        r.engine.leave(Side.Right, mut r.acts)
+        for a in r.acts {
+            match a {
+                .Down { button, at, .. } => {
+                    ok = ok && !down[button_at(button)] && inside(at)
+                    down[button_at(button)] = true
+                }
+                .Up { button, at, .. } => {
+                    ok = ok && down[button_at(button)] && inside(at)
+                    down[button_at(button)] = false
+                }
+                .Move { at, .. } => ok = ok && inside(at)
+                .Wheel { up, right } => ok = ok && up < 60 && up > -60 && right < 60 && right > -60
+                .Tap { .. } | .Paused { .. } | .Speed { .. } => {}
+            }
+        }
+        for d in down { ok = ok && !d }
+        ok && !r.engine.any_held()
+    }
+}
+
+priv fn button_at(b: Button) -> u64 { match b { .Left => 0, .Right => 1, .Middle => 2, .Back => 3, .Forward => 4 } }
+priv fn inside(p: Point) -> bool { p.x >= 0.0 && p.y >= 0.0 && p.x < 1496.0 && p.y < 967.0 }
+
+test "a stick without a reading is not a stick pushed to the corner" {
+    let r = Rig.new()
+    r.stick = Point { x: -2048.0 / 1250.0, y: -2048.0 / 1250.0 } // both raw numbers are 0
+    r.still(30)
+    assert r.wheel().0 == 0 && r.wheel().1 == 0
+}
+
+test "what Bluetooth lost is still counted after the controller goes to sleep" {
+    let r = Rig.new()
+    r.lose = 3
+    r.still(10)
+    let lost = r.engine.lost(Side.Right)
+    assert lost == 9
+    r.engine.leave(Side.Right, mut r.acts)
+    r.engine.arrive(Side.Right, V3.zero(), r.now)
+    assert r.engine.lost(Side.Right) == lost
+}

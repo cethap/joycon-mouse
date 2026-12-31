@@ -1,0 +1,154 @@
+/// The command line.
+namespace jcmouse
+
+const HELP: str = """
+jcmouse: a Joy-Con as the mouse of this Mac.
+
+  jcmouse                      start; Ctrl-C stops it
+  jcmouse doctor               check permissions, screens and controllers
+  jcmouse practice             measure yourself and tune the mouse, while it runs
+  jcmouse set NAME VALUE       change speed, acceleration, scroll or precision, also while it runs
+  jcmouse release              let go of any mouse button left pressed
+  jcmouse measure SECONDS      run without moving the pointer and tell how fast it is
+  jcmouse record SECONDS FILE  save what the controllers send
+  jcmouse replay FILE          play a recording back and tell what the mouse would do
+  jcmouse help                 this text
+
+The settings are in ~/.config/jcmouse/config.json, or in the folder JCMOUSE_HOME names.
+"""
+
+/// Apple moved this in macOS 27.3, and there it shows no question and lists nobody by itself.
+const HOW_TO_ALLOW: str = """
+In System Settings > Privacy & Security:
+  macOS 27.3 or later: System & App Protection Override, +, choose the program, Override System Protections.
+  macOS 27.0 to 27.2:  Device Control and Data Access.
+  macOS 26 or before:  Accessibility.
+Started from a terminal, the program to allow is that terminal.
+"""
+
+priv fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("JCMOUSE_HOME") is .Some(d) { if !d.is_empty() { return d.clone() } }
+    std.path.join(std.sys.home_dir() ?? "/tmp", ".config/jcmouse")
+}
+
+priv fn work(dir: str, seconds: f64, quiet: bool) -> u8
+    needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    if !quiet && !Mac.may_control() {
+        std.sys.Stdio.eprintln("jcmouse: macOS does not let this program move the pointer yet.\n$HOW_TO_ALLOW\nIt starts by itself as soon as you allow it.")
+        let _ = ask_for_control()
+        let parent = Mac.parent()
+        while !Mac.may_control() {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if Mac.parent() != parent { return 0 }
+        }
+    }
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, if quiet { "measure.lock" } else { "lock" }))? else {
+        std.sys.Stdio.eprintln("jcmouse: it is already running")
+        return 2
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    match run(dir, seconds, quiet, quiet)? {
+        .Asked | .Orphan | .TimeUp => 0
+        .NoHid => { std.sys.Stdio.eprintln("jcmouse: macOS does not let this program read controllers (Input Monitoring)"); 2 }
+    }
+}
+
+/// Whether this runs from inside an application, and not from a terminal.
+pub fn in_app(path: str) -> bool { path.contains(".app/Contents/MacOS/") }
+
+/// Opens the practice window and waits for it.
+priv fn practice(dir: str) -> u8 needs { Mac, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let child = open_window(program_path(), dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("jcmouse: the practice window is missing; run ./build.sh")
+            return 1
+        }
+    }
+    match child.close_exit()? { .Code { code } => code, .Signal { .. } | .Unknown => 1 }
+}
+
+priv fn change(dir: str, name: str, value: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let c: Option<Config> = read_config(dir).with(name, std.num.parse_f64(value) ?? std.f64.NAN)
+    let .Some(next) = c else {
+        std.sys.Stdio.eprintln("jcmouse: set speed, acceleration, scroll or precision to a number")
+        return 64
+    }
+    let text = std.json.encode(next)
+    if !save(dir, "config.json", text) { std.sys.Stdio.eprintln("jcmouse: the settings could not be saved in $dir"); return 1 }
+    std.sys.Stdio.write_out("$text\n")?
+    0
+}
+
+priv fn doctor(dir: str) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    let ok = Mac.may_control()
+    std.sys.Stdio.eprintln(if ok { "pointer control: allowed" } else { "pointer control: NOT allowed\n$HOW_TO_ALLOW" })
+    for r in screens_now() { std.sys.Stdio.eprintln("screen: ${r.w} x ${r.h} at ${r.x}, ${r.y}") }
+    std.sys.Stdio.eprintln("settings: ${std.json.encode(read_config(dir))}")
+    let .Some(hub) = Hub.open() else { std.sys.Stdio.eprintln("controllers: cannot be read"); return 2 }
+    let inbox = Inbox.new()
+    let found: u64 = 0
+    for _ in 0u64..15 {
+        hub.wait(0.1, mut inbox)
+        for n in inbox.news {
+            if n is .Arrived { device } {
+                if hub.side_of(device) is .Some(s) { found += 1; std.sys.Stdio.eprintln("controller: ${side_name(s)}") }
+            }
+        }
+    }
+    if found == 0 { std.sys.Stdio.eprintln("controller: none awake. Press a button on one; pair it in Bluetooth settings the first time.") }
+    if ok && found > 0 { 0 } else { 1 }
+}
+
+priv fn tell(path: str, dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let tale = replay(std.sys.Fs.read_text(path)?, read_config(dir).settings(), [Rect { x: 0.0, y: 0.0, w: 1496.0, h: 967.0 }])
+    let first: u64 = if tale.acts.is_empty() { 0 } else { tale.acts[0].0 }
+    let down = Point { x: 0.0, y: 0.0 }
+    for (t, a) in tale.acts {
+        let ms = (t - first) / 1_000_000
+        match a {
+            .Down { button, at, clicks } => {
+                down = at
+                std.sys.Stdio.write_out("$ms ms: press ${button} x$clicks at ${at.x.to_i64()}, ${at.y.to_i64()}\n")?
+            }
+            .Up { button, at, .. } => std.sys.Stdio.write_out("$ms ms: release ${button}, ${at.sub(down).size().to_i64()} px away\n")?
+            .Tap { key } => std.sys.Stdio.write_out("$ms ms: ${key}\n")?
+            .Paused { on } => std.sys.Stdio.write_out("$ms ms: paused $on\n")?
+            .Move { .. } | .Wheel { .. } | .Speed { .. } => {}
+        }
+    }
+    std.sys.Stdio.write_out("reports ${tale.reports}, lost readings ${tale.lost}, presses ${tale.clicks}, drags ${tale.drags}, travelled ${tale.travelled.to_u64()} px\n")?
+    0
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Signals, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let a = std.os.args()
+    let verb = if a.is_empty() { "" } else { a[0].clone() }
+    let dir = if a.len() == 3 && (verb == "work" || verb == "keep") && a[1] == "--dir" { a[2].clone() } else { home() }
+    std.sys.Fs.make_dir_all(dir)?
+    provide { Mac } {
+        match verb {
+            // Opened with a double click, the window comes with it and closing it stops the mouse.
+            "" => if !a.is_empty() { usage() } else if in_app(program_path()) { run_app(dir)? } else { supervise(dir, false)? }
+            "keep" => supervise(dir, true)?
+            "work" => work(dir, 0.0, false)?
+            "doctor" => doctor(dir)
+            "set" => if a.len() == 3 { change(dir, a[1], a[2])? } else { usage() }
+            // For the window: whether the pointer may be moved.
+            "allowed" => if Mac.may_control() { 0 } else { 1 }
+            "practice" => if a.len() == 1 { practice(dir)? } else { usage() }
+            "release" => { let_go(); 0 }
+            "measure" => if a.len() == 2 { work(dir, std.num.parse_f64(a[1]) ?? 10.0, true)? } else { usage() }
+            "record" => if a.len() == 3 { record(std.num.parse_f64(a[1]) ?? 10.0, a[2])?; 0 } else { usage() }
+            "replay" => if a.len() == 2 { tell(a[1], dir)? } else { usage() }
+            "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; 0 }
+            _ => usage()
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(HELP)
+    64
+}

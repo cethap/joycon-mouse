@@ -1,0 +1,158 @@
+namespace jcmouse
+
+/// A report with nothing in it but its id.
+priv fn blank(id: u8) -> Vec<u8> {
+    let b = Vec.filled<u8>(49, 0)
+    b[0] = id
+    b
+}
+
+test "a full report gives its buttons, stick, battery and three readings" {
+    let b = blank(0x30)
+    b[1] = 250
+    b[2] = 0x9e // full, charging
+    b[3] = 0x80 | 0x08 // ZR and A
+    b[4] = 0x02 // plus
+    b[9] = 0x34
+    b[10] = 0x52
+    b[11] = 0x67
+    b[13] = 0x00
+    b[14] = 0x10 // ax 4096
+    b[41] = 0xff
+    b[42] = 0xff // az of the third reading: -1
+    let .Some(r) = Report.parse(Side.Right, b) else { assert false; return }
+    assert r.timer == 250
+    assert r.battery == 4 && r.charging
+    assert r.pad == Pad { trigger: true, outer: true, menu: true }
+    assert r.stick_x == 0x234 && r.stick_y == 0x675
+    assert r.has_motion && r.raw[0].ax == 4096 && r.raw[2].az == -1
+}
+
+test "the left controller is the mirror of the right one" {
+    let b = blank(0x30)
+    b[5] = 0x80 | 0x40 | 0x08 // ZL, L, left arrow
+    b[4] = 0x01 | 0x08 // minus, stick
+    let .Some(r) = Report.parse(Side.Left, b) else { assert false; return }
+    assert r.pad == Pad { trigger: true, shoulder: true, outer: true, menu: true, stick: true }
+}
+
+test "short, empty and foreign reports are refused" {
+    for n in 0u64..49 { assert Report.parse(Side.Right, Vec.filled<u8>(n, 0x30)) is .None }
+    assert Report.parse(Side.Right, blank(0x3f)) is .None
+    assert Report.parse(Side.Right, blank(0x21)) is .None
+}
+
+test "any bytes parse without a trap and give finite readings" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let b: Vec<u8> = []
+        for _ in 0u64..49 { b.push(t.pick(256).to_u8()) }
+        b[0] = 0x30
+        let ok = true
+        for side in [Side.Left, Side.Right] {
+            if Report.parse(side, b) is .Some(r) {
+                let c = Calibration.default().with_motion(b).with_stick(side, b)
+                let s = c.sample(side, r.raw[1])
+                let x = c.stick_x.read(r.stick_x)
+                ok = ok && std.f64.is_finite(s.gyro.norm()) && std.f64.is_finite(s.accel.norm()) && x >= -1.0 && x <= 1.0
+            } else { ok = false }
+        }
+        ok
+    }
+}
+
+test "an absurd calibration is ignored" {
+    let before = Calibration.default()
+    let after = before.with_motion(Vec.filled<u8>(24, 0xff)).with_stick(Side.Right, Vec.filled<u8>(9, 0xff))
+    assert after.gyro_scale.x == before.gyro_scale.x && after.stick_x.mid == before.stick_x.mid
+}
+
+test "orders carry the counter, a silent motor and their arguments" {
+    let b = (Ask.Memory { at: 0x6020, len: 24 }).bytes(0x13)
+    assert b.len() == 49
+    assert b[0..16].to_vec() == [0x01, 0x03, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x10, 0x20, 0x60, 0x00, 0x00, 24]
+}
+
+/// The answer a controller gives to an order.
+priv fn answer(a: Ask, data: Vec<u8>) -> Vec<u8> {
+    let b = blank(0x21)
+    b[13] = 0x80
+    b[14] = a.id()
+    if a is .Memory { at, len } {
+        b[15] = (at & 0xff).to_u8()
+        b[16] = ((at >> 8) & 0xff).to_u8()
+        b[19] = len
+        for i in 0u64..data.len() { b[20 + i] = data[i] }
+    }
+    b
+}
+
+test "a link asks one thing at a time, repeats what is not answered, and ends ready" {
+    let l = Link.new(Side.Right, 0)
+    let now: u64 = 1
+    let first = l.next(now)
+    assert first is .Some(_)
+    // No answer yet: silence, then the same order again.
+    assert l.next(now + 100_000_000) is .None
+    let .Some(again) = l.next(now + 300_000_000) else { assert false; return }
+    assert again[10] == 0x10 && again[11] == 0x20 && again[12] == 0x60
+    // An answer about something else does not count.
+    l.hear(answer(Ask.FullReports, []), now)
+    assert !l.is_ready()
+    let orders = [
+        Ask.Memory { at: FACTORY_MOTION, len: 24 }, Ask.Memory { at: USER_MOTION, len: 26 },
+        Ask.Memory { at: 0x6046, len: 9 }, Ask.Memory { at: 0x801b, len: 11 },
+        Ask.Motion { on: true }, Ask.FullReports, Ask.Lights { mask: LIGHT_ON },
+    ]
+    for a in orders {
+        now += 400_000_000
+        let _ = l.next(now)
+        l.hear(answer(a, []), now)
+    }
+    assert l.is_ready()
+}
+
+test "a controller that never answers about its memory still gets its sensor turned on" {
+    let l = Link.new(Side.Left, 0)
+    let now: u64 = 1
+    let motion = false
+    for _ in 0u64..200 {
+        now += 260_000_000
+        if l.next(now) is .Some(b) { if b[10] == 0x40 { motion = true } }
+    }
+    assert motion && !l.is_ready()
+}
+
+test "silence and a dead sensor both ask for motion again" {
+    let l = Link.new(Side.Right, 0)
+    for a in [Ask.Memory { at: FACTORY_MOTION, len: 24 }, Ask.Memory { at: USER_MOTION, len: 26 }, Ask.Memory { at: 0x6046, len: 9 }, Ask.Memory { at: 0x801b, len: 11 }, Ask.Motion { on: true }, Ask.FullReports, Ask.Lights { mask: LIGHT_ON }] {
+        let _ = l.next(1)
+        l.hear(answer(a, []), 1)
+    }
+    assert l.is_ready()
+    assert l.next(500_000_000) is .None
+    assert l.next(1_100_000_000) is .Some(_)
+    l.hear(answer(Ask.Motion { on: true }, []), 1_100_000_000)
+    let _ = l.next(1_100_000_001)
+    l.hear(answer(Ask.FullReports, []), 1_100_000_001)
+    assert l.is_ready()
+    for _ in 0u64..33 { l.saw_motion(false) }
+    assert !l.is_ready()
+}
+
+test "the owner's calibration is only used when it is really there" {
+    let l = Link.new(Side.Right, 0)
+    let _ = l.next(1)
+    // Numbers read from the owner's right controller.
+    let real: Vec<u8> = []
+    for v in [-115i32, -128, 459, 16384, 16384, 16384, 14, -13, 14, 15335, 15335, 15335] {
+        let u = (v + 65536) % 65536
+        real.push((u % 256).to_u8())
+        real.push((u / 256).to_u8())
+    }
+    l.hear(answer(Ask.Memory { at: FACTORY_MOTION, len: 24 }, real), 1)
+    assert std.f64.abs(l.cal.gyro_scale.x - 0.0611) < 0.0002 && l.cal.gyro_zero.y == -13.0
+    let kept = l.cal.gyro_scale.x
+    let _ = l.next(2)
+    l.hear(answer(Ask.Memory { at: USER_MOTION, len: 26 }, Vec.filled<u8>(26, 0xff)), 2)
+    assert l.cal.gyro_scale.x == kept
+}
